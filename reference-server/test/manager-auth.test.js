@@ -1164,16 +1164,15 @@ test('manager admin — quota policy validation', async () => {
         assert.equal((await putUserQuota(user.id, { status: 'active' })).status, 400);
         assert.equal((await putUserQuota(user.id, { hourly_token_limit: -5, status: 'active' })).status, 400);
         assert.equal((await putUserQuota(user.id, { hourly_token_limit: 0.5, status: 'active' })).status, 400);
-        assert.equal((await putUserQuota(user.id, { daily_token_limit: 10, warning_threshold: 1.5 })).status, 400);
-        const ok = await putUserQuota(user.id, { daily_token_limit: 10, warning_threshold: 0.8 });
+        const ok = await putUserQuota(user.id, { daily_token_limit: 10 });
         assert.equal(ok.status, 200);
-        assert.equal((await ok.json()).warning_threshold, 0.8);
+        assert.equal((await ok.json()).daily_token_limit, 10);
     } finally {
         stopServer(server, tmp);
     }
 });
 
-test('manager admin — quota notifications fire once per threshold per window', async () => {
+test('manager admin — limit-reached email is recorded once per period per window', async () => {
     const { server, tmp, dbPath } = startServer({ adminExternalUserIds: 'admin-user' });
     try {
         await waitForServer(server, BASE);
@@ -1181,21 +1180,17 @@ test('manager admin — quota notifications fire once per threshold per window',
         const { user, key } = getUserAndActiveKey(dbPath);
 
         insertParentUsage(dbPath, key.id, 600, new Date().toISOString());
-        assert.equal((await putUserQuota(user.id, { monthly_token_limit: 1000, warning_threshold: 0.5 })).status, 200);
+        assert.equal((await putUserQuota(user.id, { daily_token_limit: 1000, monthly_token_limit: 1000 })).status, 200);
         assert.equal((await parentChat(key.key)).status, 200);
-        assert.equal((await parentChat(key.key)).status, 200);
-
-        let rows = readQuotaNotifications(dbPath);
-        assert.deepEqual(rows, [{ scope_type: 'user', period: 'monthly', kind: 'warning', recipient: 'test-admin@example.test' }]);
+        assert.deepEqual(readQuotaNotifications(dbPath), []);
 
         insertParentUsage(dbPath, key.id, 1000, new Date().toISOString());
         assert.equal((await parentChat(key.key)).status, 429);
         assert.equal((await parentChat(key.key)).status, 429);
 
-        rows = readQuotaNotifications(dbPath);
-        assert.equal(rows.length, 2);
-        assert.equal(rows.filter(r => r.kind === 'limit').length, 1);
-        assert.equal(rows.filter(r => r.kind === 'warning').length, 1);
+        const rows = readQuotaNotifications(dbPath);
+        assert.deepEqual(rows.map(r => r.period).sort(), ['daily', 'monthly']);
+        assert.ok(rows.every(r => r.kind === 'limit' && r.recipient === 'test-admin@example.test'));
     } finally {
         stopServer(server, tmp);
     }

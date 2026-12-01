@@ -249,7 +249,6 @@ export interface QuotaPolicyInput {
     hourly_token_limit: number | null;
     daily_token_limit: number | null;
     monthly_token_limit: number | null;
-    warning_threshold: number | null;
     status: 'active' | 'disabled';
 }
 
@@ -271,7 +270,6 @@ export interface QuotaStatus {
     hourly_token_limit: number | null;
     daily_token_limit: number | null;
     monthly_token_limit: number | null;
-    warning_threshold: number | null;
     // Monthly-window fields, kept for clients written against the monthly-only API.
     used_tokens: number;
     remaining_tokens: number | null;
@@ -282,14 +280,11 @@ export interface QuotaStatus {
     allowed: boolean;
 }
 
-export type QuotaNotificationKind = 'warning' | 'limit';
-
 export interface QuotaNotification {
     scope_type: QuotaScopeType;
     scope_id: string;
     scope_name: string;
     owner_email: string | null;
-    kind: QuotaNotificationKind;
     window: QuotaWindowStatus;
 }
 
@@ -543,7 +538,8 @@ export class AgentStore {
       );
       CREATE INDEX IF NOT EXISTS idx_quota_policies_scope ON quota_policies(scope_type, scope_id);
 
-      -- One row per (scope, period, kind, window); the UNIQUE constraint is what de-duplicates emails.
+      -- One row per (scope, period, window); the UNIQUE constraint is what de-duplicates emails.
+      -- kind is always 'limit'.
       CREATE TABLE IF NOT EXISTS quota_notifications (
         id TEXT PRIMARY KEY,
         scope_type TEXT NOT NULL,
@@ -560,7 +556,6 @@ export class AgentStore {
     `);
         ensureColumn(this.db, 'quota_policies', 'hourly_token_limit', 'INTEGER');
         ensureColumn(this.db, 'quota_policies', 'daily_token_limit', 'INTEGER');
-        ensureColumn(this.db, 'quota_policies', 'warning_threshold', 'REAL');
     }
 
     /** Check if a token is a valid parent or agent key (single query) */
@@ -882,17 +877,16 @@ export class AgentStore {
         this.db.prepare(`
           INSERT INTO quota_policies (
             id, scope_type, scope_id, hourly_token_limit, daily_token_limit, monthly_token_limit,
-            warning_threshold, status, created_at, updated_at
+            status, created_at, updated_at
           )
           VALUES (
             @id, @scope_type, @scope_id, @hourly_token_limit, @daily_token_limit, @monthly_token_limit,
-            @warning_threshold, @status, @now, @now
+            @status, @now, @now
           )
           ON CONFLICT(scope_type, scope_id) DO UPDATE SET
             hourly_token_limit = excluded.hourly_token_limit,
             daily_token_limit = excluded.daily_token_limit,
             monthly_token_limit = excluded.monthly_token_limit,
-            warning_threshold = excluded.warning_threshold,
             status = excluded.status,
             updated_at = excluded.updated_at
         `).run({
@@ -934,7 +928,7 @@ export class AgentStore {
 
     getQuotaStatus(scopeType: QuotaScopeType, scopeId: string, requestedTokens = 0, now = new Date()): QuotaStatus {
         const policy = this.db.prepare(`
-          SELECT hourly_token_limit, daily_token_limit, monthly_token_limit, warning_threshold, status
+          SELECT hourly_token_limit, daily_token_limit, monthly_token_limit, status
           FROM quota_policies
           WHERE scope_type = ? AND scope_id = ?
         `).get(scopeType, scopeId) as QuotaPolicyInput | undefined;
@@ -972,7 +966,6 @@ export class AgentStore {
             hourly_token_limit: limits.hourly,
             daily_token_limit: limits.daily,
             monthly_token_limit: limits.monthly,
-            warning_threshold: policy?.warning_threshold ?? null,
             used_tokens: monthly?.used_tokens ?? this.getTokenUsage(scopeType, scopeId, month.start, month.end),
             remaining_tokens: monthly?.remaining_tokens ?? null,
             requested_tokens: requestedTokens,
@@ -1000,22 +993,19 @@ export class AgentStore {
         for (const { scopeType, scopeId } of this.quotaScopes(parentKeyId, agentId)) {
             const status = this.getQuotaStatus(scopeType, scopeId, 0, now);
             for (const window of status.windows) {
-                let kind: QuotaNotificationKind | null = null;
-                if (window.used_tokens >= window.limit) kind = 'limit';
-                else if (status.warning_threshold !== null && window.used_tokens >= window.limit * status.warning_threshold) kind = 'warning';
-                if (!kind) continue;
+                if (window.used_tokens < window.limit) continue;
 
                 const owner = this.quotaOwner(scopeType, scopeId);
                 const result = this.db.prepare(`
                   INSERT OR IGNORE INTO quota_notifications (
                     id, scope_type, scope_id, period, kind, window_start, used_tokens, token_limit, recipient, created_at
-                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  ) VALUES (?, ?, ?, ?, 'limit', ?, ?, ?, ?, ?)
                 `).run(
-                    generateId('quotanotif'), scopeType, scopeId, window.period, kind, window.window_start,
+                    generateId('quotanotif'), scopeType, scopeId, window.period, window.window_start,
                     window.used_tokens, window.limit, owner.email, now.toISOString(),
                 );
                 if (result.changes === 0) continue;
-                claimed.push({ scope_type: scopeType, scope_id: scopeId, scope_name: owner.name, owner_email: owner.email, kind, window });
+                claimed.push({ scope_type: scopeType, scope_id: scopeId, scope_name: owner.name, owner_email: owner.email, window });
             }
         }
         return claimed;
@@ -1025,8 +1015,8 @@ export class AgentStore {
     releaseQuotaNotification(n: QuotaNotification): void {
         this.db.prepare(`
           DELETE FROM quota_notifications
-          WHERE scope_type = ? AND scope_id = ? AND period = ? AND kind = ? AND window_start = ?
-        `).run(n.scope_type, n.scope_id, n.window.period, n.kind, n.window.window_start);
+          WHERE scope_type = ? AND scope_id = ? AND period = ? AND kind = 'limit' AND window_start = ?
+        `).run(n.scope_type, n.scope_id, n.window.period, n.window.window_start);
     }
 
     private quotaOwner(scopeType: QuotaScopeType, scopeId: string): { name: string; email: string | null } {

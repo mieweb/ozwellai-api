@@ -284,8 +284,6 @@ export const QuotaPolicyRequestSchema = z.object({
   hourly_token_limit: TokenLimitSchema,
   daily_token_limit: TokenLimitSchema,
   monthly_token_limit: TokenLimitSchema,
-  /** Fraction of a limit (0-1, exclusive) at which a warning email is sent. Null disables warnings. */
-  warning_threshold: z.number().gt(0).lt(1).nullable().optional(),
 });
 
 export const QuotaWindowStatusSchema = z.object({
@@ -306,7 +304,6 @@ export const QuotaStatusSchema = z.object({
   hourly_token_limit: z.number().int().positive().nullable(),
   daily_token_limit: z.number().int().positive().nullable(),
   monthly_token_limit: z.number().int().positive().nullable(),
-  warning_threshold: z.number().nullable(),
   /** Monthly-window fields kept for backward compatibility. */
   used_tokens: z.number().int().nonnegative(),
   remaining_tokens: z.number().int().nonnegative().nullable(),

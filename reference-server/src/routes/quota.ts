@@ -43,7 +43,6 @@ export function notifyQuotaThresholds(parentKeyId: string | null, agentId: strin
     if (!n.owner_email) continue;
     sendQuotaEmail({
       to: n.owner_email,
-      kind: n.kind,
       scopeType: n.scope_type,
       scopeName: n.scope_name,
       period: n.window.period,

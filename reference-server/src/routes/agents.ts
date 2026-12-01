@@ -229,7 +229,6 @@ type QuotaBody = {
     hourly_token_limit?: unknown;
     daily_token_limit?: unknown;
     monthly_token_limit?: unknown;
-    warning_threshold?: unknown;
     status?: unknown;
 };
 
@@ -241,7 +240,6 @@ const QUOTA_BODY_SCHEMA = {
         hourly_token_limit: { type: ['number', 'null'] },
         daily_token_limit: { type: ['number', 'null'] },
         monthly_token_limit: { type: ['number', 'null'] },
-        warning_threshold: { type: ['number', 'null'] },
         status: { type: 'string', enum: ['active', 'disabled'] },
     },
 };
@@ -264,17 +262,7 @@ function normalizeQuotaBody(body: QuotaBody | undefined): { policy: QuotaPolicyI
     if (status === 'active' && QUOTA_LIMIT_FIELDS.every(field => limits[field] === null)) {
         return { error: 'An active quota needs at least one of hourly_token_limit, daily_token_limit or monthly_token_limit', param: 'monthly_token_limit' };
     }
-    const threshold = body?.warning_threshold;
-    if (threshold !== undefined && threshold !== null && (typeof threshold !== 'number' || !(threshold > 0 && threshold < 1))) {
-        return { error: "'warning_threshold' must be a number between 0 and 1 (exclusive) or null", param: 'warning_threshold' };
-    }
-    return {
-        policy: {
-            ...limits,
-            warning_threshold: typeof threshold === 'number' ? threshold : null,
-            status,
-        },
-    };
+    return { policy: { ...limits, status } };
 }
 
 // Shared by the server-wide and per-parent-key restriction endpoints, which take the same body.
