@@ -91,6 +91,9 @@ export class OzwellAI {
     const url = `${this.baseURL}${endpoint}`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    const callerSignal = options.signal;
+    if (callerSignal?.aborted) controller.abort();
+    else callerSignal?.addEventListener('abort', () => controller.abort(), { once: true });
 
     try {
       const headers: Record<string, string> = {
@@ -128,11 +131,13 @@ export class OzwellAI {
    * Create a chat completion
    */
   async createChatCompletion(
-    request: ChatCompletionRequest
+    request: ChatCompletionRequest,
+    options: { signal?: AbortSignal } = {}
   ): Promise<ChatCompletionResponse> {
     return this.makeRequest<ChatCompletionResponse>('/v1/chat/completions', {
       method: 'POST',
       body: JSON.stringify(request),
+      signal: options.signal,
     });
   }
 
@@ -155,7 +160,8 @@ export class OzwellAI {
    * ```
    */
   async *createChatCompletionStream(
-    request: ChatCompletionRequest
+    request: ChatCompletionRequest,
+    options: { signal?: AbortSignal } = {}
   ): AsyncGenerator<ChatCompletionChunk, void, unknown> {
     // Force stream to true
     const streamRequest = { ...request, stream: true };
@@ -163,6 +169,8 @@ export class OzwellAI {
     const url = `${this.baseURL}/v1/chat/completions`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    if (options.signal?.aborted) controller.abort();
+    else options.signal?.addEventListener('abort', () => controller.abort(), { once: true });
 
     try {
       const response = await fetch(url, {

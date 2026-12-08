@@ -1,10 +1,10 @@
 {
   "_generated": {
-    "message": "This file is auto-generated from ZOD schemas in /spec. DO NOT EDIT MANUALLY.\n See: https://github.com/mieweb/ozwellai-api/blob/main/spec/index.ts\n\nGit commit: 43eb78768f218b14da6d7a302a8f1248598c080b\n\n",
+    "message": "This file is auto-generated from ZOD schemas in /spec. DO NOT EDIT MANUALLY.\n See: https://github.com/mieweb/ozwellai-api/blob/main/spec/index.ts\n\nGit commit: dd376a30f71ec4c180f3dc3fe74052a8f1e01757\n\n",
     "source": "../../spec/index.ts",
     "generator": "write-spec.js",
-    "generatedAt": "2026-12-08T20:35:19.863Z",
-    "gitHead": "43eb78768f218b14da6d7a302a8f1248598c080b"
+    "generatedAt": "2026-12-08T21:14:17.243Z",
+    "gitHead": "dd376a30f71ec4c180f3dc3fe74052a8f1e01757"
   },
   "openapi": "3.1.0",
   "info": {

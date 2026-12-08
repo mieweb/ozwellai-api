@@ -31,6 +31,7 @@ export interface RunRecord {
     bytes: number;
     // Number of registries (runs, idempotency) holding this record.
     refs: number;
+    idempotent: boolean;
     isSettled: boolean;
     settled: Promise<void>;
     settle: () => void;
@@ -47,7 +48,7 @@ const CANCEL_CONFIRM_MS = 5_000;
 export const RUN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 const runs = new Map<string, RunRecord>();
-const idempotency = new Map<string, { run: RunRecord; expiresAt: number }>();
+const idempotency = new Map<string, RunRecord>();
 const protectedCount = new Map<string, number>();
 let retainedBytes = 0;
 
@@ -73,19 +74,20 @@ function expired(run: RunRecord, now: number): boolean {
 }
 
 function prune(now = Date.now()): void {
-    for (const [key, entry] of idempotency) {
-        if (entry.expiresAt > now) continue;
+    for (const [key, run] of idempotency) {
+        if (isActive(run) || !expired(run, now)) continue;
         idempotency.delete(key);
-        adjustProtected(entry.run, -1);
-        release(entry.run);
+        run.idempotent = false;
+        adjustProtected(run, -1);
+        release(run);
     }
     let history = 0;
-    for (const run of runs.values()) if (!isActive(run)) history++;
+    for (const run of runs.values()) if (!isActive(run) && !run.idempotent) history++;
     for (const [id, run] of runs) {
         if (isActive(run)) continue;
-        if (!expired(run, now) && history <= MAX_RUN_HISTORY) continue;
+        if (!expired(run, now) && (run.idempotent || history <= MAX_RUN_HISTORY)) continue;
         runs.delete(id);
-        history--;
+        if (!run.idempotent) history--;
         release(run);
     }
 }
@@ -111,8 +113,7 @@ export type IdempotencyLookup =
 
 export function lookupIdempotency(parentKeyId: string | null, agentId: string | null, key: string): IdempotencyLookup {
     prune();
-    const entry = idempotency.get(`${parentKeyId ?? '-'}:${agentId ?? '-'}:${key}`);
-    const run = entry?.run;
+    const run = idempotency.get(`${parentKeyId ?? '-'}:${agentId ?? '-'}:${key}`);
     if (!run) return { kind: 'new' };
     if (isActive(run)) return { kind: 'in_flight', run };
     if (run.overflow || !run.response) return { kind: 'unavailable', run };
@@ -154,6 +155,7 @@ export function startRun(params: {
         overflow: false,
         bytes: 0,
         refs: 0,
+        idempotent: false,
         isSettled: false,
         settled,
         settle: () => {
@@ -176,10 +178,8 @@ export function startRun(params: {
     runs.set(key, run);
     run.refs++;
     if (params.idempotencyKey) {
-        idempotency.set(`${params.parentKeyId ?? '-'}:${params.agentId ?? '-'}:${params.idempotencyKey}`, {
-            run,
-            expiresAt: Date.now() + RUN_TTL_MS,
-        });
+        idempotency.set(`${params.parentKeyId ?? '-'}:${params.agentId ?? '-'}:${params.idempotencyKey}`, run);
+        run.idempotent = true;
         run.refs++;
         adjustProtected(run, 1);
     }
@@ -294,7 +294,7 @@ export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<
     });
 }
 
-/** Iterate a stream until the signal fires, then close it so the underlying request is released. */
+/** Iterate a stream until the signal fires, then wait for it to close so shutdown is confirmed. */
 export async function* abortableIterable<T>(source: AsyncIterable<T>, signal: AbortSignal): AsyncGenerator<T> {
     const iterator = source[Symbol.asyncIterator]();
     try {
@@ -304,7 +304,7 @@ export async function* abortableIterable<T>(source: AsyncIterable<T>, signal: Ab
             yield next.value;
         }
     } finally {
-        void Promise.resolve(iterator.return?.()).catch(() => { /* already closed */ });
+        try { await iterator.return?.(); } catch { /* already closed or aborted */ }
     }
 }
 
