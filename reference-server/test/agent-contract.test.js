@@ -23,7 +23,9 @@ function startServer() {
 }
 
 async function stopServer(server, tmp) {
-    const exited = new Promise(resolve => server.once('exit', resolve));
+    const exited = server.exitCode !== null || server.signalCode !== null
+        ? Promise.resolve()
+        : new Promise(resolve => server.once('exit', resolve));
     try {
         if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(server.pid), '/T', '/F']);
         else process.kill(-server.pid, 'SIGKILL');

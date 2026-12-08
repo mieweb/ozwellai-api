@@ -659,6 +659,8 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       }
     },
   }, async (request, reply) => {
+    let activeRun: RunRecord | null = null;
+    try {
     // Validate authorization — only agent keys (agnt_key-) and parent keys (ozw_) accepted
     if (!validateAuth(request.headers.authorization)) {
       reply.code(401);
@@ -803,6 +805,10 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
         reply.code(409);
         return createError('A request with this Idempotency-Key is still in progress', 'invalid_request_error', 'Idempotency-Key', 'idempotency_in_flight');
       }
+      if (prior.kind === 'unavailable') {
+        reply.code(409);
+        return createError('The original result for this Idempotency-Key is too large to replay; it will not be re-executed', 'invalid_request_error', 'Idempotency-Key', 'idempotency_result_unavailable');
+      }
       if (prior.kind === 'replay' && prior.run.response) {
         request.log.info({ runId: prior.run.id, idempotencyKey }, 'Replaying stored response for repeated Idempotency-Key');
         reply.code(prior.run.response.statusCode);
@@ -813,9 +819,12 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       }
     }
     const runId = requestedRunId ?? generateId('run');
+    if (getRun(usageContext.parentKeyId, runId)?.status === 'running') {
+      reply.code(409);
+      return createError('A completion for this X-Ozwell-Run-Id is still in progress', 'invalid_request_error', 'X-Ozwell-Run-Id', 'run_in_progress');
+    }
     request.log = request.log.child({ runId });
-    reply.raw.setHeader('X-Ozwell-Run-Id', runId);
-    const run: RunRecord = startRun({
+    const started = startRun({
       reply,
       runId,
       parentKeyId: usageContext.parentKeyId,
@@ -824,15 +833,25 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       idempotencyKey: idempotencyKey ?? null,
       stream: Boolean(body.stream),
     });
+    if (!started) {
+      reply.code(503);
+      reply.header('Retry-After', '60');
+      return createError('Too many retained runs; try again later', 'server_error', null, 'run_capacity_exceeded');
+    }
+    const run: RunRecord = started;
+    activeRun = run;
+    reply.raw.setHeader('X-Ozwell-Run-Id', runId);
     trackReply(run, reply);
     const runAborted = () => run.controller.signal.aborted;
+    // Set once the MCP loop starts adding per-round usage to the run, so final accounting doesn't double-count.
+    let runUsageSynced = false;
 
     const recordUsage = (model: string | null, statusCode: number, response?: unknown, provider?: string | null) => {
       if (!usageContext) return;
       const usage = response && typeof response === 'object' && 'usage' in response
         ? (response as { usage?: TokenUsage }).usage
         : undefined;
-      addRunUsage(run, usage);
+      if (!runUsageSynced) addRunUsage(run, usage);
       try {
         recordUsageAndNotify({
           parent_key_id: usageContext.parentKeyId,
@@ -1087,6 +1106,8 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       // request.raw.destroyed is already true once the body is read, so watch the response socket instead.
       reply.raw.once('close', () => { if (!reply.raw.writableFinished) disconnected = true; });
       run.controller.signal.addEventListener('abort', () => { disconnected = true; }, { once: true });
+      if (runAborted()) disconnected = true;
+      runUsageSynced = true;
       const usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
       const sse = stream ? startSse(reply, request.headers.origin) : null;
       let activeModel = model;
@@ -1139,6 +1160,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
           usage.prompt_tokens += response.usage?.prompt_tokens ?? 0;
           usage.completion_tokens += response.usage?.completion_tokens ?? 0;
           usage.total_tokens += response.usage?.total_tokens ?? 0;
+          addRunUsage(run, response.usage);
           const calls = response.choices[0].message.tool_calls ?? [];
           const mcpCalls = calls.filter(c => session.isMcpTool(c.function.name));
           if (lastRound || mcpCalls.length === 0) break;
@@ -1201,6 +1223,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
           usage.prompt_tokens += err.usage?.prompt_tokens ?? 0;
           usage.completion_tokens += err.usage?.completion_tokens ?? 0;
           usage.total_tokens += err.usage?.total_tokens ?? 0;
+          addRunUsage(run, err.usage);
         }
         recordUsage(activeModel, 502, { usage }, provider);
         const incomplete = err instanceof IncompleteResponseError;
@@ -1508,6 +1531,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
             }, STREAMING_HEARTBEAT_MS);
           }
 
+          let latestUsage: TokenUsage | undefined;
           try {
             const requestForClient = {
               ...requestOptions,
@@ -1523,7 +1547,6 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
             const buffers: Record<string, string> = {};
             // Buffer for partial <think> tags that span multiple chunks
             const thinkBuffer = { partial: '' };
-            let latestUsage: TokenUsage | undefined;
             let sawOutput = false;
             let sawToolCalls = false;
             let lastFinish: string | undefined;
@@ -1654,8 +1677,8 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
             }
 
             if (!recovered) {
-              recordUsage(model, 502, undefined, provider);
-              reply.raw.write(`event: error\ndata: ${JSON.stringify({ error: { message: 'Upstream provider request failed', type: 'server_error' } })}\n\n`);
+              recordUsage(model, 502, latestUsage ? { usage: latestUsage } : undefined, provider);
+              reply.raw.write(`event: error\ndata: ${JSON.stringify(toSseErrorPayload({ error: { message: 'Upstream provider request failed', type: 'server_error' }, ...(latestUsage && { usage: latestUsage }) }))}\n\n`);
             }
 
             // Headers already sent, just end the stream
@@ -1758,6 +1781,9 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
     const response = respondMockOrError('llm_error', model, normalizedMessages, stream, reply, request.headers.origin, filteredTools);
     recordUsage(model, reply.statusCode, response, provider);
     return response;
+    } finally {
+      (activeRun as RunRecord | null)?.settle();
+    }
   });
 
   // Runs are visible to the parent key that owns them, or to the agent key that started them.
@@ -1793,7 +1819,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       return createError('Invalid or missing API key', 'invalid_request_error', null, 'invalid_api_key');
     }
     if (!found.run) return { id: request.params.run_id, status: 'unknown' };
-    const result = cancelRun(found.run, replyFor(found.run));
+    const result = await cancelRun(found.run, replyFor(found.run));
     request.log.info({ runId: found.run.id, result }, 'Run cancel requested');
     return { id: found.run.id, status: result, usage: found.run.usage };
   });

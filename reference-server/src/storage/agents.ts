@@ -1313,6 +1313,10 @@ export class AgentStore {
                     created_at: now,
                 });
             }
+            this.db.prepare(`
+              UPDATE agents SET revision = COALESCE(revision, 1) + 1, updated_at = ?
+              WHERE id = ? AND parent_key = ?
+            `).run(Math.floor(Date.now() / 1000), agentId, parentKey);
         });
         save();
         return this.getAgentModelPolicy(agentId);

@@ -374,7 +374,7 @@ export const RunSchema = z.object({
 
 export const RunCancelResponseSchema = z.object({
   id: z.string(),
-  status: z.enum(['cancelled', 'already_finished', 'unknown']),
+  status: z.enum(['cancelled', 'cancelling', 'already_finished', 'unknown']),
 });
 
 // Stable SSE `error` event payload

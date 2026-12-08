@@ -26,27 +26,43 @@ export interface RunRecord {
     controller: AbortController;
     response: { statusCode: number; contentType: string | undefined; body: string } | null;
     stream: boolean;
+    // True when the response exceeded the capture budget and cannot be replayed.
+    overflow: boolean;
+    bytes: number;
+    settled: Promise<void>;
+    settle: () => void;
 }
 
 const RUN_TTL_MS = Number(process.env.RUN_TTL_MS || 24 * 60 * 60 * 1000);
-const MAX_RUNS = 10_000;
+const MAX_RETAINED_RUNS = Number(process.env.MAX_RETAINED_RUNS || 5_000);
+const MAX_RETAINED_BYTES = Number(process.env.MAX_RETAINED_RUN_BYTES || 64 * 1024 * 1024);
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
+const CANCEL_CONFIRM_MS = 5_000;
 export const RUN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 const runs = new Map<string, RunRecord>();
 const idempotency = new Map<string, { run: RunRecord; expiresAt: number }>();
+
+function expired(run: RunRecord, now: number): boolean {
+    return run.finished_at !== null && run.finished_at * 1000 + RUN_TTL_MS <= now;
+}
 
 function prune(now = Date.now()): void {
     for (const [key, entry] of idempotency) {
         if (entry.expiresAt <= now) idempotency.delete(key);
     }
     for (const [id, run] of runs) {
-        if (run.finished_at && run.finished_at * 1000 + RUN_TTL_MS <= now) runs.delete(id);
+        if (expired(run, now)) runs.delete(id);
     }
-    while (runs.size > MAX_RUNS) {
-        const oldest = runs.keys().next().value as string;
-        runs.delete(oldest);
-    }
+}
+
+// Records held by either registry; used for admission so retry-safety entries are never evicted early.
+function retained(): { count: number; bytes: number } {
+    const all = new Set<RunRecord>(runs.values());
+    for (const entry of idempotency.values()) all.add(entry.run);
+    let bytes = 0;
+    for (const run of all) bytes += run.bytes;
+    return { count: all.size, bytes };
 }
 
 function scopedRunKey(parentKeyId: string | null, runId: string): string {
@@ -54,12 +70,14 @@ function scopedRunKey(parentKeyId: string | null, runId: string): string {
 }
 
 export function getRun(parentKeyId: string | null, runId: string): RunRecord | null {
+    prune();
     return runs.get(scopedRunKey(parentKeyId, runId)) ?? null;
 }
 
 export type IdempotencyLookup =
     | { kind: 'new' }
     | { kind: 'in_flight'; run: RunRecord }
+    | { kind: 'unavailable'; run: RunRecord }
     | { kind: 'replay'; run: RunRecord };
 
 export function lookupIdempotency(parentKeyId: string | null, agentId: string | null, key: string): IdempotencyLookup {
@@ -68,12 +86,13 @@ export function lookupIdempotency(parentKeyId: string | null, agentId: string | 
     const run = entry?.run;
     if (!run) return { kind: 'new' };
     if (run.status === 'running') return { kind: 'in_flight', run };
+    if (run.overflow || !run.response) return { kind: 'unavailable', run };
     return { kind: 'replay', run };
 }
 
 /**
  * Register a run and tee everything written to the response so it can be replayed for a
- * repeated Idempotency-Key and summarized by GET /v1/runs/{id}.
+ * repeated Idempotency-Key and summarized by GET /v1/runs/{id}. Returns null at capacity.
  */
 export function startRun(params: {
     reply: FastifyReply;
@@ -83,9 +102,12 @@ export function startRun(params: {
     agentRevision: number | null;
     idempotencyKey: string | null;
     stream: boolean;
-}): RunRecord {
+}): RunRecord | null {
     prune();
+    if (retained().count >= MAX_RETAINED_RUNS) return null;
     const key = scopedRunKey(params.parentKeyId, params.runId);
+    let settle!: () => void;
+    const settled = new Promise<void>(resolve => { settle = resolve; });
     const run: RunRecord = {
         id: params.runId,
         parent_key_id: params.parentKeyId,
@@ -99,6 +121,10 @@ export function startRun(params: {
         controller: new AbortController(),
         response: null,
         stream: params.stream,
+        overflow: false,
+        bytes: 0,
+        settled,
+        settle,
     };
     runs.delete(key);
     runs.set(key, run);
@@ -111,14 +137,18 @@ export function startRun(params: {
 
     const raw = params.reply.raw;
     const chunks: Buffer[] = [];
-    let captured = 0;
     const capture = (chunk: unknown, encoding?: unknown) => {
-        if (chunk === undefined || chunk === null || typeof chunk === 'function') return;
+        if (run.overflow || chunk === undefined || chunk === null || typeof chunk === 'function') return;
         const buf = Buffer.isBuffer(chunk)
             ? chunk
             : Buffer.from(String(chunk), typeof encoding === 'string' ? encoding as BufferEncoding : 'utf8');
-        if (captured + buf.length > MAX_CAPTURE_BYTES) return;
-        captured += buf.length;
+        if (run.bytes + buf.length > MAX_CAPTURE_BYTES || retained().bytes + buf.length > MAX_RETAINED_BYTES) {
+            run.overflow = true;
+            run.bytes = 0;
+            chunks.length = 0;
+            return;
+        }
+        run.bytes += buf.length;
         chunks.push(buf);
     };
     const origWrite = raw.write.bind(raw) as (...args: unknown[]) => boolean;
@@ -160,8 +190,11 @@ export function addRunUsage(run: RunRecord, usage: Partial<RunUsage> | undefined
     run.usage.total_tokens += usage.total_tokens ?? 0;
 }
 
-/** Cancel a running run: abort in-flight work and close its response with an error event. */
-export function cancelRun(run: RunRecord, reply: FastifyReply | null): 'cancelled' | 'already_finished' {
+/**
+ * Cancel a running run: abort in-flight work, close its response, and wait for the handler to
+ * stop. Returns 'cancelling' if work has not confirmed it stopped within CANCEL_CONFIRM_MS.
+ */
+export async function cancelRun(run: RunRecord, reply: FastifyReply | null): Promise<'cancelled' | 'cancelling' | 'already_finished'> {
     if (run.status !== 'running') return 'already_finished';
     run.status = 'cancelled';
     run.finished_at = Math.floor(Date.now() / 1000);
@@ -174,7 +207,11 @@ export function cancelRun(run: RunRecord, reply: FastifyReply | null): 'cancelle
             reply.raw.destroy();
         }
     }
-    return 'cancelled';
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(true), CANCEL_CONFIRM_MS); });
+    const unconfirmed = await Promise.race([run.settled.then(() => false), timedOut]);
+    clearTimeout(timer);
+    return unconfirmed ? 'cancelling' : 'cancelled';
 }
 
 const activeReplies = new Map<RunRecord, FastifyReply>();
