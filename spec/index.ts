@@ -353,7 +353,7 @@ export const AgentUpdateRequestSchema = z.object({
 });
 
 // Chat completion runs
-export const RunStatusSchema = z.enum(['running', 'completed', 'failed', 'cancelled']);
+export const RunStatusSchema = z.enum(['running', 'cancelling', 'completed', 'failed', 'cancelled']);
 
 export const RunSchema = z.object({
   id: z.string(),

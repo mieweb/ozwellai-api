@@ -5,7 +5,7 @@ import type { FastifyReply } from 'fastify';
  * State is per-process and expires after RUN_TTL_MS; it is not shared across replicas.
  */
 
-export type RunStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+export type RunStatus = 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
 
 export interface RunUsage {
     prompt_tokens: number;
@@ -29,12 +29,18 @@ export interface RunRecord {
     // True when the response exceeded the capture budget and cannot be replayed.
     overflow: boolean;
     bytes: number;
+    // Number of registries (runs, idempotency) holding this record.
+    refs: number;
+    isSettled: boolean;
     settled: Promise<void>;
     settle: () => void;
 }
 
 const RUN_TTL_MS = Number(process.env.RUN_TTL_MS || 24 * 60 * 60 * 1000);
-const MAX_RETAINED_RUNS = Number(process.env.MAX_RETAINED_RUNS || 5_000);
+// Completed runs without an Idempotency-Key are history only and evicted oldest-first.
+const MAX_RUN_HISTORY = Number(process.env.MAX_RUN_HISTORY || 5_000);
+// In-flight runs plus retry records per parent key; these are never evicted early.
+const MAX_PROTECTED_PER_TENANT = Number(process.env.MAX_PROTECTED_RUNS_PER_KEY || 1_000);
 const MAX_RETAINED_BYTES = Number(process.env.MAX_RETAINED_RUN_BYTES || 64 * 1024 * 1024);
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 const CANCEL_CONFIRM_MS = 5_000;
@@ -42,6 +48,25 @@ export const RUN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 const runs = new Map<string, RunRecord>();
 const idempotency = new Map<string, { run: RunRecord; expiresAt: number }>();
+const protectedCount = new Map<string, number>();
+let retainedBytes = 0;
+
+const tenant = (run: RunRecord) => run.parent_key_id ?? '-';
+const isActive = (run: RunRecord) => run.status === 'running' || run.status === 'cancelling';
+
+function release(run: RunRecord): void {
+    run.refs--;
+    if (run.refs <= 0) {
+        retainedBytes -= run.bytes;
+        run.bytes = 0;
+    }
+}
+
+function adjustProtected(run: RunRecord, delta: number): void {
+    const next = (protectedCount.get(tenant(run)) ?? 0) + delta;
+    if (next <= 0) protectedCount.delete(tenant(run));
+    else protectedCount.set(tenant(run), next);
+}
 
 function expired(run: RunRecord, now: number): boolean {
     return run.finished_at !== null && run.finished_at * 1000 + RUN_TTL_MS <= now;
@@ -49,20 +74,20 @@ function expired(run: RunRecord, now: number): boolean {
 
 function prune(now = Date.now()): void {
     for (const [key, entry] of idempotency) {
-        if (entry.expiresAt <= now) idempotency.delete(key);
+        if (entry.expiresAt > now) continue;
+        idempotency.delete(key);
+        adjustProtected(entry.run, -1);
+        release(entry.run);
     }
+    let history = 0;
+    for (const run of runs.values()) if (!isActive(run)) history++;
     for (const [id, run] of runs) {
-        if (expired(run, now)) runs.delete(id);
+        if (isActive(run)) continue;
+        if (!expired(run, now) && history <= MAX_RUN_HISTORY) continue;
+        runs.delete(id);
+        history--;
+        release(run);
     }
-}
-
-// Records held by either registry; used for admission so retry-safety entries are never evicted early.
-function retained(): { count: number; bytes: number } {
-    const all = new Set<RunRecord>(runs.values());
-    for (const entry of idempotency.values()) all.add(entry.run);
-    let bytes = 0;
-    for (const run of all) bytes += run.bytes;
-    return { count: all.size, bytes };
 }
 
 function scopedRunKey(parentKeyId: string | null, runId: string): string {
@@ -72,6 +97,10 @@ function scopedRunKey(parentKeyId: string | null, runId: string): string {
 export function getRun(parentKeyId: string | null, runId: string): RunRecord | null {
     prune();
     return runs.get(scopedRunKey(parentKeyId, runId)) ?? null;
+}
+
+export function isRunActive(run: RunRecord | null): boolean {
+    return Boolean(run && isActive(run));
 }
 
 export type IdempotencyLookup =
@@ -85,14 +114,15 @@ export function lookupIdempotency(parentKeyId: string | null, agentId: string | 
     const entry = idempotency.get(`${parentKeyId ?? '-'}:${agentId ?? '-'}:${key}`);
     const run = entry?.run;
     if (!run) return { kind: 'new' };
-    if (run.status === 'running') return { kind: 'in_flight', run };
+    if (isActive(run)) return { kind: 'in_flight', run };
     if (run.overflow || !run.response) return { kind: 'unavailable', run };
     return { kind: 'replay', run };
 }
 
 /**
  * Register a run and tee everything written to the response so it can be replayed for a
- * repeated Idempotency-Key and summarized by GET /v1/runs/{id}. Returns null at capacity.
+ * repeated Idempotency-Key and summarized by GET /v1/runs/{id}. Returns null when this
+ * parent key is at its limit of in-flight runs and retry records.
  */
 export function startRun(params: {
     reply: FastifyReply;
@@ -104,10 +134,10 @@ export function startRun(params: {
     stream: boolean;
 }): RunRecord | null {
     prune();
-    if (retained().count >= MAX_RETAINED_RUNS) return null;
+    if ((protectedCount.get(params.parentKeyId ?? '-') ?? 0) >= MAX_PROTECTED_PER_TENANT) return null;
     const key = scopedRunKey(params.parentKeyId, params.runId);
-    let settle!: () => void;
-    const settled = new Promise<void>(resolve => { settle = resolve; });
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>(resolve => { resolveSettled = resolve; });
     const run: RunRecord = {
         id: params.runId,
         parent_key_id: params.parentKeyId,
@@ -123,16 +153,35 @@ export function startRun(params: {
         stream: params.stream,
         overflow: false,
         bytes: 0,
+        refs: 0,
+        isSettled: false,
         settled,
-        settle,
+        settle: () => {
+            if (run.isSettled) return;
+            run.isSettled = true;
+            adjustProtected(run, -1);
+            if (run.status === 'cancelling') {
+                run.status = 'cancelled';
+                run.finished_at = Math.floor(Date.now() / 1000);
+            }
+            resolveSettled();
+        },
     };
-    runs.delete(key);
+    adjustProtected(run, 1);
+    const previous = runs.get(key);
+    if (previous) {
+        runs.delete(key);
+        release(previous);
+    }
     runs.set(key, run);
+    run.refs++;
     if (params.idempotencyKey) {
         idempotency.set(`${params.parentKeyId ?? '-'}:${params.agentId ?? '-'}:${params.idempotencyKey}`, {
             run,
             expiresAt: Date.now() + RUN_TTL_MS,
         });
+        run.refs++;
+        adjustProtected(run, 1);
     }
 
     const raw = params.reply.raw;
@@ -142,13 +191,15 @@ export function startRun(params: {
         const buf = Buffer.isBuffer(chunk)
             ? chunk
             : Buffer.from(String(chunk), typeof encoding === 'string' ? encoding as BufferEncoding : 'utf8');
-        if (run.bytes + buf.length > MAX_CAPTURE_BYTES || retained().bytes + buf.length > MAX_RETAINED_BYTES) {
+        if (run.bytes + buf.length > MAX_CAPTURE_BYTES || retainedBytes + buf.length > MAX_RETAINED_BYTES) {
             run.overflow = true;
+            retainedBytes -= run.bytes;
             run.bytes = 0;
             chunks.length = 0;
             return;
         }
         run.bytes += buf.length;
+        retainedBytes += buf.length;
         chunks.push(buf);
     };
     const origWrite = raw.write.bind(raw) as (...args: unknown[]) => boolean;
@@ -175,10 +226,13 @@ export function startRun(params: {
         };
         run.status_code = raw.statusCode;
         if (run.status !== 'running') return;
-        run.status = !raw.writableFinished
-            ? 'cancelled'
-            : (raw.statusCode >= 400 || /^event: error$/m.test(body) ? 'failed' : 'completed');
-        run.finished_at = Math.floor(Date.now() / 1000);
+        if (!raw.writableFinished) {
+            // Stays non-terminal until the handler confirms it stopped.
+            run.status = run.isSettled ? 'cancelled' : 'cancelling';
+        } else {
+            run.status = raw.statusCode >= 400 || /^event: error$/m.test(body) ? 'failed' : 'completed';
+        }
+        if (run.status !== 'cancelling') run.finished_at = Math.floor(Date.now() / 1000);
     });
     return run;
 }
@@ -191,20 +245,21 @@ export function addRunUsage(run: RunRecord, usage: Partial<RunUsage> | undefined
 }
 
 /**
- * Cancel a running run: abort in-flight work, close its response, and wait for the handler to
- * stop. Returns 'cancelling' if work has not confirmed it stopped within CANCEL_CONFIRM_MS.
+ * Cancel a run: abort in-flight work, close its response, and wait for the handler to stop.
+ * Returns 'cancelling' (and the run stays non-terminal) if that isn't confirmed within CANCEL_CONFIRM_MS.
  */
 export async function cancelRun(run: RunRecord, reply: FastifyReply | null): Promise<'cancelled' | 'cancelling' | 'already_finished'> {
-    if (run.status !== 'running') return 'already_finished';
-    run.status = 'cancelled';
-    run.finished_at = Math.floor(Date.now() / 1000);
-    run.controller.abort();
-    if (reply && !reply.raw.writableEnded) {
-        if (reply.raw.headersSent && run.stream) {
-            reply.raw.write(`event: error\ndata: ${JSON.stringify({ code: 'run_cancelled', message: 'Run was cancelled', usage: run.usage })}\n\n`);
-            reply.raw.end('data: [DONE]\n\n');
-        } else {
-            reply.raw.destroy();
+    if (!isActive(run)) return run.status === 'cancelled' ? 'cancelled' : 'already_finished';
+    if (run.status === 'running') {
+        run.status = 'cancelling';
+        run.controller.abort();
+        if (reply && !reply.raw.writableEnded) {
+            if (reply.raw.headersSent && run.stream) {
+                reply.raw.write(`event: error\ndata: ${JSON.stringify({ code: 'run_cancelled', message: 'Run was cancelled', usage: run.usage })}\n\n`);
+                reply.raw.end('data: [DONE]\n\n');
+            } else {
+                reply.raw.destroy();
+            }
         }
     }
     let timer: NodeJS.Timeout | undefined;
@@ -212,6 +267,45 @@ export async function cancelRun(run: RunRecord, reply: FastifyReply | null): Pro
     const unconfirmed = await Promise.race([run.settled.then(() => false), timedOut]);
     clearTimeout(timer);
     return unconfirmed ? 'cancelling' : 'cancelled';
+}
+
+export class RunAbortedError extends Error {
+    constructor() {
+        super('Run was cancelled');
+    }
+}
+
+/** Reject as soon as the signal fires, without waiting for `promise` to settle. */
+export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) {
+        promise.catch(() => { /* abandoned */ });
+        return Promise.reject(new RunAbortedError());
+    }
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => {
+            promise.catch(() => { /* abandoned */ });
+            reject(new RunAbortedError());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+            value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+            err => { signal.removeEventListener('abort', onAbort); reject(err); },
+        );
+    });
+}
+
+/** Iterate a stream until the signal fires, then close it so the underlying request is released. */
+export async function* abortableIterable<T>(source: AsyncIterable<T>, signal: AbortSignal): AsyncGenerator<T> {
+    const iterator = source[Symbol.asyncIterator]();
+    try {
+        while (true) {
+            const next = await raceAbort(iterator.next(), signal);
+            if (next.done) return;
+            yield next.value;
+        }
+    } finally {
+        void Promise.resolve(iterator.return?.()).catch(() => { /* already closed */ });
+    }
 }
 
 const activeReplies = new Map<RunRecord, FastifyReply>();
@@ -257,7 +351,7 @@ export function runView(run: RunRecord) {
         agent_revision: run.agent_revision,
         status_code: run.status_code,
         usage: run.usage,
-        output: run.status === 'running' ? null : runOutput(run),
+        output: isActive(run) ? null : runOutput(run),
         created_at: run.created_at,
         finished_at: run.finished_at,
     };

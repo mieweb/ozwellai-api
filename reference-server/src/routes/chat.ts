@@ -13,7 +13,7 @@ import { ensureProvidersConfigured, isDirectProviderConfigured, resolveChatTrans
 import { convertTiffParts, TiffConversionError } from '../llm/tiff';
 import { capabilitiesFor, createChunkTranslator, toChatCompletion, toChatUsage, toResponsesInput, toResponsesTools, usesReasoningTokenParam, type ChatInputMessage, type ChatToolDef } from '../llm/harness-adapter';
 import { MCP_MAX_TOOL_ITERATIONS, MCP_TOOL_PREFIX, openMcpSession, parseMcpServers, type McpServerConfig, type McpSession } from '../mcp/remote';
-import { addRunUsage, cancelRun, getRun, lookupIdempotency, replyFor, RUN_ID_RE, runView, startRun, trackReply, type RunRecord } from '../runs';
+import { abortableIterable, addRunUsage, cancelRun, getRun, isRunActive, lookupIdempotency, raceAbort, replyFor, RUN_ID_RE, RunAbortedError, runView, startRun, trackReply, type RunRecord } from '../runs';
 
 // SSE Heartbeat Configuration
 // Send keepalive every 25s to prevent 60s Nginx timeout
@@ -819,7 +819,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       }
     }
     const runId = requestedRunId ?? generateId('run');
-    if (getRun(usageContext.parentKeyId, runId)?.status === 'running') {
+    if (isRunActive(getRun(usageContext.parentKeyId, runId))) {
       reply.code(409);
       return createError('A completion for this X-Ozwell-Run-Id is still in progress', 'invalid_request_error', 'X-Ozwell-Run-Id', 'run_in_progress');
     }
@@ -1175,7 +1175,8 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
             try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* shown as empty */ }
             const startedAt = Date.now();
             sse?.writeEvent('tool_status', { id: call.id, server, tool, arguments: args, status: 'running' });
-            const result = await session.call(call.function.name, call.function.arguments);
+            // Abandoning the call on cancel is safe: session.close() in finally tears down the transport.
+            const result = await raceAbort(session.call(call.function.name, call.function.arguments), run.controller.signal);
             let error: string | undefined;
             try { error = (JSON.parse(result) as { error?: string })?.error; } catch { /* plain-text result */ }
             if (error) request.log.warn({ server, tool, error }, 'MCP tool call failed');
@@ -1218,6 +1219,10 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
         sse.end();
         return;
       } catch (err) {
+        if (err instanceof RunAbortedError) {
+          stopIfDisconnected();
+          return;
+        }
         request.log.error({ err, backend, provider, model: activeModel }, 'LLM request failed during MCP tool loop');
         if (err instanceof IncompleteResponseError) {
           usage.prompt_tokens += err.usage?.prompt_tokens ?? 0;
@@ -1290,13 +1295,13 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
 
       const directMcp = await openAgentMcp();
       if (directMcp) {
-        return respondWithMcp(directMcp, async (msgs, loopTools, m) => {
+        return await respondWithMcp(directMcp, async (msgs, loopTools, m) => {
           const conv = toResponsesInput(msgs as ChatInputMessage[]);
           const loopHarnessTools = toResponsesTools(loopTools as ChatToolDef[] | undefined);
           const params: CompletionParams = { ...buildParams(m), instructions: conv.instructions, input: conv.input };
           delete params.tools;
           if (loopHarnessTools) params.tools = loopHarnessTools;
-          const collected = await collectCompletionStream(await createAICompletion(params));
+          const collected = await raceAbort((async () => collectCompletionStream(await createAICompletion(params)))(), run.controller.signal);
           if (collected.status === 'failed' || collected.status === 'error') {
             throw new Error(collected.reason || `Provider returned ${collected.status}`);
           }
@@ -1320,12 +1325,12 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
         // Throws before any body write when the provider rejects the request (e.g. 404),
         // so a fallback retry can still start a clean stream.
         const streamOnce = async (m: string) => {
-          const source = await createAICompletion(buildParams(m));
+          const source = await raceAbort(createAICompletion(buildParams(m)), run.controller.signal);
           const id = generateId('chatcmpl');
           const created = Math.floor(Date.now() / 1000);
           const translator = createChunkTranslator({ id, model: m, created });
           const thinkBuffer = { partial: '' };
-          for await (const chunk of source) {
+          for await (const chunk of abortableIterable(source, run.controller.signal)) {
             if (runAborted()) break;
             for (const ccChunk of translator.translate(chunk)) {
               sse.writeData(normalizeChunkThinking(ccChunk as unknown as Record<string, unknown>, thinkBuffer));
@@ -1411,8 +1416,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       }
 
       const completeOnce = async (m: string) => {
-        const source = await createAICompletion(buildParams(m));
-        const collected = await collectCompletionStream(source);
+        const collected = await raceAbort((async () => collectCompletionStream(await createAICompletion(buildParams(m))))(), run.controller.signal);
         if (collected.status === 'failed' || collected.status === 'error') {
           throw new Error(collected.reason || `Provider returned ${collected.status}`);
         }
@@ -1460,8 +1464,8 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
     // --- Gateway (LLM_BASE_URL) ---
       const gatewayMcp = await openAgentMcp();
       if (gatewayMcp) {
-        return respondWithMcp(gatewayMcp, async (msgs, loopTools, m) => {
-          const response = await createLlmClient(provider).createChatCompletion({
+        return await respondWithMcp(gatewayMcp, async (msgs, loopTools, m) => {
+          const response = await raceAbort(createLlmClient(provider).createChatCompletion({
             model: m,
             messages: msgs,
             ...tokenParamFor(m),
@@ -1469,7 +1473,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
             ...(response_format && { response_format }),
             ...(loopTools && loopTools.length > 0 && { tools: loopTools }),
             stream: false,
-          } as unknown as ClientChatCompletionRequest) as unknown as LoopResponse;
+          } as unknown as ClientChatCompletionRequest), run.controller.signal) as unknown as LoopResponse;
           const msg = response.choices?.[0]?.message;
           if (!msg) throw new Error('Gateway returned no choices');
           normalizeMessageThinking(msg as Record<string, unknown>);
@@ -1551,7 +1555,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
             let sawToolCalls = false;
             let lastFinish: string | undefined;
 
-            for await (const chunk of streamResponse) {
+            for await (const chunk of abortableIterable(streamResponse, run.controller.signal)) {
               if (runAborted()) break;
               latestUsage = (chunk as unknown as { usage?: TokenUsage }).usage || latestUsage;
               try {
@@ -1664,7 +1668,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
                 const retryStream = client.createChatCompletionStream(retryRequest as unknown as ClientChatCompletionRequest);
                 const retryThinkBuffer = { partial: '' };
                 let retryLatestUsage: TokenUsage | undefined;
-                for await (const chunk of retryStream) {
+                for await (const chunk of abortableIterable(retryStream, run.controller.signal)) {
                   retryLatestUsage = (chunk as unknown as { usage?: TokenUsage }).usage || retryLatestUsage;
                   const normalized = normalizeChunkThinking(chunk as unknown as Record<string, unknown>, retryThinkBuffer);
                   reply.raw.write(`data: ${JSON.stringify(normalized)}\n\n`);
@@ -1694,7 +1698,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
             ...(filteredTools && filteredTools.length > 0 && { tools: requestOptions.tools }),
             stream: false as const,
           };
-          const response = await client.createChatCompletion(requestForClientNonStream as unknown as ClientChatCompletionRequest);
+          const response = await raceAbort(client.createChatCompletion(requestForClientNonStream as unknown as ClientChatCompletionRequest), run.controller.signal);
           // Normalize thinking tokens and extract tool calls from non-streaming response
           try {
             if (response && Array.isArray(response.choices)) {
