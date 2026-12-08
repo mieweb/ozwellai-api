@@ -96,6 +96,9 @@ export const ChatCompletionRequestSchema = z.object({
   logit_bias: z.record(z.string(), z.number()).optional(),
   response_format: ResponseFormatSchema.optional(),
   user: z.string().optional(),
+  // Ozwell extensions for agent-key calls: restrict or disable server-side (MCP) tools.
+  allowed_remote_tools: z.array(z.string()).optional(),
+  remote_tools: z.enum(['auto', 'none']).optional(),
 });
 
 export const ChatCompletionChoiceSchema = z.object({
@@ -319,3 +322,74 @@ export type QuotaPeriod = z.infer<typeof QuotaPeriodSchema>;
 export type QuotaPolicyRequest = z.infer<typeof QuotaPolicyRequestSchema>;
 export type QuotaWindowStatus = z.infer<typeof QuotaWindowStatusSchema>;
 export type QuotaStatus = z.infer<typeof QuotaStatusSchema>;
+
+// Agents (remote agent catalog)
+export const AgentOwnerSchema = z.object({
+  type: z.literal('parent_key'),
+  id: z.string(),
+});
+
+export const AgentSummarySchema = z.object({
+  id: z.string(),
+  key_hint: z.string(),
+  name: z.string(),
+  description: z.string().nullable(),
+  skills: z.array(z.string()),
+  enabled: z.boolean(),
+  archived: z.boolean(),
+  // Bumped on every change; send as If-Match on PUT and X-Ozwell-Agent-Revision on chat.
+  revision: z.number().int().min(1),
+  owner: AgentOwnerSchema,
+  created_by: z.string().nullable(),
+  created_at: z.number().int(),
+  updated_at: z.number().int(),
+});
+
+export const AgentUpdateRequestSchema = z.object({
+  yaml: z.string().optional(),
+  enabled: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  secrets: z.record(z.string(), z.string().nullable()).optional(),
+});
+
+// Chat completion runs
+export const RunStatusSchema = z.enum(['running', 'completed', 'failed', 'cancelled']);
+
+export const RunSchema = z.object({
+  id: z.string(),
+  object: z.literal('run'),
+  status: RunStatusSchema,
+  agent_id: z.string().nullable(),
+  agent_revision: z.number().int().nullable(),
+  status_code: z.number().int().nullable(),
+  usage: z.object({
+    prompt_tokens: z.number().int(),
+    completion_tokens: z.number().int(),
+    total_tokens: z.number().int(),
+  }),
+  output: z.string().nullable(),
+  created_at: z.number().int(),
+  finished_at: z.number().int().nullable(),
+});
+
+export const RunCancelResponseSchema = z.object({
+  id: z.string(),
+  status: z.enum(['cancelled', 'already_finished', 'unknown']),
+});
+
+// Stable SSE `error` event payload
+export const StreamErrorEventSchema = z.object({
+  code: z.string(),
+  message: z.string(),
+  usage: z.object({
+    prompt_tokens: z.number().int().optional(),
+    completion_tokens: z.number().int().optional(),
+    total_tokens: z.number().int().optional(),
+  }).optional(),
+});
+
+export type AgentSummary = z.infer<typeof AgentSummarySchema>;
+export type AgentUpdateRequest = z.infer<typeof AgentUpdateRequestSchema>;
+export type Run = z.infer<typeof RunSchema>;
+export type RunCancelResponse = z.infer<typeof RunCancelResponseSchema>;
+export type StreamErrorEvent = z.infer<typeof StreamErrorEventSchema>;

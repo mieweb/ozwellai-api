@@ -128,10 +128,44 @@ function normalizeTools(tools: unknown): { name: string; [k: string]: unknown }[
 }
 
 /** Extract YAML string from request body (string or {yaml} wrapper). Returns null if empty. */
-function extractYamlInput(body: string | { yaml: string }): string | null {
+function extractYamlInput(body: string | { yaml?: string }): string | null {
     const raw = typeof body === 'string' ? body : body?.yaml;
     if (typeof raw !== 'string' || !raw.trim()) return null;
     return raw;
+}
+
+/** Read optional enabled/archived flags from a JSON body. Returns an error message on bad types. */
+function extractAgentState(body: unknown): { state: { enabled?: boolean; archived?: boolean }; error: null } | { state: null; error: string } {
+    if (!body || typeof body !== 'object') return { state: {}, error: null };
+    const state: { enabled?: boolean; archived?: boolean } = {};
+    for (const field of ['enabled', 'archived'] as const) {
+        const value = (body as Record<string, unknown>)[field];
+        if (value === undefined) continue;
+        if (typeof value !== 'boolean') return { state: null, error: `'${field}' must be a boolean` };
+        state[field] = value;
+    }
+    return { state, error: null };
+}
+
+/** Parse an If-Match header into a revision number. undefined = no precondition, null = unparseable. */
+export function parseIfMatchRevision(header: string | string[] | undefined): number | null | undefined {
+    const raw = Array.isArray(header) ? header[0] : header;
+    if (raw === undefined || raw.trim() === '' || raw.trim() === '*') return undefined;
+    const value = raw.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
+    return /^\d+$/.test(value) ? Number(value) : null;
+}
+
+function agentDescription(parsed: ParsedAgentFields): string | null {
+    return typeof parsed.description === 'string' ? parsed.description : null;
+}
+
+/** Tenant identity: each parent key is its own catalog, so agents never mix across keys. */
+function agentOwner(agent: Agent) {
+    return { type: 'parent_key' as const, id: agent.parent_key };
+}
+
+function agentSkills(parsed: ParsedAgentFields): string[] {
+    return Array.isArray(parsed.skills) ? parsed.skills.filter((s): s is string => typeof s === 'string') : [];
 }
 
 const MAX_SECRET_LENGTH = 8192;
@@ -333,6 +367,15 @@ function parseAndValidate(
         reply.code(400);
         return { parsed: null, error: createError("'instructions' is required", 'invalid_request_error') };
     }
+    if (parsed.description !== undefined && parsed.description !== null && typeof parsed.description !== 'string') {
+        reply.code(400);
+        return { parsed: null, error: createError("'description' must be a string", 'invalid_request_error', 'description') };
+    }
+    if (parsed.skills !== undefined && parsed.skills !== null
+        && (!Array.isArray(parsed.skills) || !parsed.skills.every(s => typeof s === 'string'))) {
+        reply.code(400);
+        return { parsed: null, error: createError("'skills' must be an array of strings", 'invalid_request_error', 'skills') };
+    }
     try {
         assertNoLiteralCredentials(parseMcpServers(parsed.mcp_servers));
     } catch (err) {
@@ -358,8 +401,16 @@ function toAgentView(agent: Agent) {
         agent_id: agent.id,
         key_hint: formatAgentKeyHint(agent.agent_key),
         created_at: agent.created_at,
+        updated_at: agent.updated_at,
+        created_by: agent.created_by,
+        owner: agentOwner(agent),
+        revision: agent.revision,
+        enabled: agent.enabled,
+        archived: agent.archived,
         yaml: agent.yaml,
         name: parsed.name,
+        description: agentDescription(parsed),
+        skills: agentSkills(parsed),
         instructions: parsed.instructions,
         provider: policy.default_provider,
         model: policy.default_model ?? parsed.model,
@@ -527,7 +578,7 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
     };
 
     type AgentParams = { agent_id: string };
-    type AgentBody = string | { yaml: string };
+    type AgentBody = string | { yaml?: string; enabled?: boolean; archived?: boolean };
 
     async function listAgentsForCurrentKey(request: FastifyRequest, reply: FastifyReply) {
         const parentKey = request.apiKey!.id;
@@ -542,6 +593,13 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
                         id: view.agent_id,
                         key_hint: view.key_hint,
                         name: view.name,
+                        description: view.description,
+                        skills: view.skills,
+                        enabled: view.enabled,
+                        archived: view.archived,
+                        revision: view.revision,
+                        owner: view.owner,
+                        created_by: view.created_by,
                         provider: view.provider,
                         model: view.model,
                         default_model: view.default_model,
@@ -549,7 +607,9 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
                         model_policy_source: view.model_policy_source,
                         tools: view.tools,
                         behavior: view.behavior,
+                        mcp_servers: view.mcp_servers,
                         created_at: view.created_at,
+                        updated_at: view.updated_at,
                         metrics: view.metrics,
                     };
                 }),
@@ -590,16 +650,19 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
                 agent_key: generateAgentKey(),
                 parent_key: parentKey,
                 yaml: yamlInput,
+                created_by: request.managerUser?.id ?? parentKey,
             });
             agentStore.setAgentSecrets(agent.id, secretsInput.secrets);
 
             reply.code(201);
             reply.header('Cache-Control', 'no-store');
+            reply.header('ETag', `"${agent.revision}"`);
             return {
                 agent_id: agent.id,
                 agent_key: agent.agent_key,
                 key_hint: formatAgentKeyHint(agent.agent_key),
                 created_at: agent.created_at,
+                revision: agent.revision,
             };
         } catch (error) {
             request.log.error({ err: error }, 'Agent registration failed');
@@ -618,6 +681,7 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
                 reply.code(404);
                 return createError('Agent not found', 'invalid_request_error');
             }
+            reply.header('ETag', `"${agent.revision}"`);
             return toAgentView(agent);
         } catch (error) {
             request.log.error({ err: error, agentId: agent_id }, 'Failed to retrieve agent');
@@ -631,37 +695,72 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
         const { agent_id } = request.params;
 
         try {
+            const expectedRevision = parseIfMatchRevision(request.headers['if-match']);
+            if (expectedRevision === null) {
+                reply.code(412);
+                return createError('If-Match must be a quoted agent revision, e.g. "3"', 'invalid_request_error', 'If-Match', 'revision_mismatch');
+            }
+
+            const stateInput = extractAgentState(request.body);
+            if (stateInput.error !== null) {
+                reply.code(400);
+                return createError(stateInput.error, 'invalid_request_error');
+            }
+
             const yamlInput = extractYamlInput(request.body);
-            if (!yamlInput) {
+            const hasStateChange = Object.keys(stateInput.state).length > 0;
+            if (!yamlInput && !hasStateChange) {
                 reply.code(400);
                 return createError("'yaml' field is required", 'invalid_request_error');
             }
 
-            const validation = parseAndValidate(yamlInput, reply);
-            if (validation.error) return validation.error;
+            let parsedYaml: ParsedAgentFields | null = null;
+            if (yamlInput) {
+                const validation = parseAndValidate(yamlInput, reply);
+                if (validation.error) return validation.error;
+                parsedYaml = validation.parsed;
+            }
 
             const secretsInput = extractSecrets(request.body);
             if (secretsInput.error !== null) {
                 reply.code(400);
                 return createError(secretsInput.error, 'invalid_request_error', 'secrets');
             }
-            if (!agentStore.getOwned(agent_id, parentKey)) {
+            const existing = agentStore.getOwned(agent_id, parentKey);
+            if (!existing) {
                 reply.code(404);
                 return createError('Agent not found', 'invalid_request_error');
             }
-            const missing = missingSecrets(validation.parsed, agentStore.listAgentSecretNames(agent_id), secretsInput.secrets);
+            const missing = missingSecrets(parsedYaml ?? parseAgentYaml(existing.yaml), agentStore.listAgentSecretNames(agent_id), secretsInput.secrets);
             if (missing.length) {
                 reply.code(400);
                 return createError(`Missing secrets referenced by mcp_servers: ${missing.join(', ')}`, 'invalid_request_error', 'secrets', 'missing_secrets');
             }
 
-            const updated = agentStore.updateAgent(agent_id, parentKey, yamlInput);
+            const updated = agentStore.updateAgent(
+                agent_id,
+                parentKey,
+                { yaml: yamlInput ?? undefined, ...stateInput.state },
+                expectedRevision,
+            );
+            if (updated === 'conflict') {
+                const current = agentStore.getOwned(agent_id, parentKey);
+                reply.code(412);
+                if (current) reply.header('ETag', `"${current.revision}"`);
+                return createError(
+                    `Agent revision ${expectedRevision} is not current (current: ${current?.revision ?? 'unknown'})`,
+                    'invalid_request_error',
+                    'If-Match',
+                    'revision_mismatch',
+                );
+            }
             if (!updated) {
                 reply.code(404);
                 return createError('Agent not found', 'invalid_request_error');
             }
             agentStore.setAgentSecrets(agent_id, secretsInput.secrets);
 
+            reply.header('ETag', `"${updated.revision}"`);
             return { ...toAgentView(updated), updated: true };
         } catch (error) {
             request.log.error({ err: error, agentId: agent_id }, 'Agent update failed');
@@ -1379,6 +1478,11 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
             return {
                 id: agent.id,
                 name: parsed.name,
+                description: agentDescription(parsed),
+                skills: agentSkills(parsed),
+                enabled: agent.enabled,
+                archived: agent.archived,
+                revision: agent.revision,
                 model: parsed.model,
                 default_model: policy.default_provider && policy.default_model
                     ? { provider: policy.default_provider, model: policy.default_model }
@@ -1490,7 +1594,7 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
     }, getAgentForCurrentKey);
 
     // PUT /v1/manager/agents/:agent_id (update manager-authenticated user agent)
-    fastify.put<{ Params: { agent_id: string }; Body: string | { yaml: string } }>('/v1/manager/agents/:agent_id', {
+    fastify.put<{ Params: { agent_id: string }; Body: AgentBody }>('/v1/manager/agents/:agent_id', {
         schema: { params: agentIdParam, tags: ['Manager Agents'], summary: 'Update manager-authenticated user agent' },
         preHandler: managerHeaderAuth,
     }, updateAgentForCurrentKey);
@@ -1520,8 +1624,28 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
     }, getAgentForCurrentKey);
 
     // PUT /v1/agents/:agent_id (update agent)
-    fastify.put<{ Params: { agent_id: string }; Body: string | { yaml: string } }>('/v1/agents/:agent_id', {
-        schema: { headers: authHeaders, params: agentIdParam, tags: ['Agents'], summary: 'Update an agent' },
+    fastify.put<{ Params: { agent_id: string }; Body: AgentBody }>('/v1/agents/:agent_id', {
+        schema: {
+            headers: authHeaders,
+            params: agentIdParam,
+            tags: ['Agents'],
+            summary: 'Update an agent',
+            description: 'Send If-Match: "<revision>" for optimistic concurrency; a stale revision returns 412 revision_mismatch. Every update bumps revision.',
+            body: {
+                oneOf: [
+                    { type: 'string', description: 'Raw YAML agent definition (application/yaml)' },
+                    {
+                        type: 'object',
+                        properties: {
+                            yaml: { type: 'string', description: 'YAML agent definition string (optional when only enabled/archived change)' },
+                            enabled: { type: 'boolean' },
+                            archived: { type: 'boolean' },
+                            secrets: { type: 'object', additionalProperties: { type: ['string', 'null'] } },
+                        },
+                    },
+                ],
+            },
+        },
         preHandler: apiKeyAuth
     }, updateAgentForCurrentKey);
 

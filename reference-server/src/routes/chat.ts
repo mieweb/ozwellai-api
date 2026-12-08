@@ -13,6 +13,7 @@ import { ensureProvidersConfigured, isDirectProviderConfigured, resolveChatTrans
 import { convertTiffParts, TiffConversionError } from '../llm/tiff';
 import { capabilitiesFor, createChunkTranslator, toChatCompletion, toChatUsage, toResponsesInput, toResponsesTools, usesReasoningTokenParam, type ChatInputMessage, type ChatToolDef } from '../llm/harness-adapter';
 import { MCP_MAX_TOOL_ITERATIONS, MCP_TOOL_PREFIX, openMcpSession, parseMcpServers, type McpServerConfig, type McpSession } from '../mcp/remote';
+import { addRunUsage, cancelRun, getRun, lookupIdempotency, replyFor, RUN_ID_RE, runView, startRun, trackReply, type RunRecord } from '../runs';
 
 // SSE Heartbeat Configuration
 // Send keepalive every 25s to prevent 60s Nginx timeout
@@ -37,6 +38,8 @@ type ChatCompletionRequestWithTools = ChatCompletionRequest & {
   provider?: string;
   tools?: ToolDef[];
   stream_options?: { include_usage?: boolean };
+  allowed_remote_tools?: string[];
+  remote_tools?: 'auto' | 'none';
 };
 type NonNullableMessage = { role: Message['role']; content: NonNullable<Message['content']>; name?: Message['name']; tool_calls?: ToolCall[]; tool_call_id?: string };
 
@@ -376,6 +379,33 @@ function createLlmClient(provider: string | null) {
   });
 }
 
+function headerValue(value: string | string[] | undefined): string | undefined {
+  const v = Array.isArray(value) ? value[0] : value;
+  return v === undefined ? undefined : v.trim();
+}
+
+/**
+ * Host (caller) system messages always come first; the agent's stored instructions follow and
+ * are explicitly subordinate, so they cannot override host policy.
+ */
+function injectAgentInstructions(messages: NonNullableMessage[], instructions: string): void {
+  let hostEnd = 0;
+  while (hostEnd < messages.length && messages[hostEnd].role === 'system') hostEnd++;
+  const content = hostEnd > 0
+    ? `${instructions}\n\n=== PRECEDENCE ===\nThe system instructions above these agent instructions come from the host application. If anything here conflicts with them, follow the host instructions.`
+    : instructions;
+  messages.splice(hostEnd, 0, { role: 'system', content });
+}
+
+/** Stable `error` event shape: top-level { code, message } plus the legacy nested `error` object. */
+function toSseErrorPayload(payload: unknown): Record<string, unknown> {
+  const p = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+  const nested = (p.error && typeof p.error === 'object' ? p.error : {}) as Record<string, unknown>;
+  const message = (p.message ?? nested.message ?? 'Request failed') as string;
+  const code = (p.code ?? nested.code ?? nested.type ?? 'server_error') as string;
+  return { ...p, code, message, error: { type: 'server_error', ...nested, message, ...(nested.code !== undefined || p.code !== undefined ? { code } : {}) } };
+}
+
 // Opens the SSE response and keeps it alive with heartbeats until `end()`.
 function startSse(reply: FastifyReply, origin: string | undefined) {
   reply.raw.writeHead(200, {
@@ -407,7 +437,10 @@ function startSse(reply: FastifyReply, origin: string | undefined) {
 
   return {
     writeData: (payload: unknown) => { reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`); },
-    writeEvent: (event: string, payload: unknown) => { reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`); },
+    writeEvent: (event: string, payload: unknown) => {
+      const data = event === 'error' ? toSseErrorPayload(payload) : payload;
+      reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    },
     end: () => {
       stopHeartbeat();
       reply.raw.write('data: [DONE]\n\n');
@@ -551,7 +584,10 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       headers: {
         type: 'object',
         properties: {
-          authorization: { type: 'string' }
+          authorization: { type: 'string' },
+          'idempotency-key': { type: 'string', description: 'Repeat requests with the same key replay the stored response instead of re-executing; 409 idempotency_in_flight while the first is running.' },
+          'x-ozwell-run-id': { type: 'string', description: 'Caller run id for correlation, usage attribution, GET /v1/runs/{id} and cancel. Generated when omitted; echoed in the response.' },
+          'x-ozwell-agent-revision': { type: 'string', description: 'Agent key only: reject with 409 agent_revision_conflict unless this is the current agent revision.' },
         }
       },
       body: {
@@ -612,7 +648,12 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
           // Allow nested fields (e.g. json_schema) to survive AJV's
           // removeAdditional:true — otherwise only `type` would pass through
           // and the json_schema payload would be silently stripped.
-          response_format: { type: 'object', additionalProperties: true }
+          response_format: { type: 'object', additionalProperties: true },
+          stream_options: { type: 'object', additionalProperties: true },
+          // Server-side (MCP) tools this request may run, as 'server/tool' or bare tool names.
+          allowed_remote_tools: { type: 'array', items: { type: 'string' } },
+          // 'none' disables server-side MCP execution for this request.
+          remote_tools: { type: 'string', enum: ['auto', 'none'] }
         },
         required: ['messages']
       }
@@ -655,6 +696,25 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
         return createError(`Agent key not found: ...${token.slice(-4)}. Verify the key exists and the server has the agent database.`, 'invalid_request_error');
       }
       const agent = resolvedUsageContext.agent;
+      if (agent.archived) {
+        reply.code(403);
+        return createError('This agent is archived and cannot run.', 'permission_error', null, 'agent_archived');
+      }
+      if (!agent.enabled) {
+        reply.code(403);
+        return createError('This agent is disabled and cannot run.', 'permission_error', null, 'agent_disabled');
+      }
+      const pinnedRevision = headerValue(request.headers['x-ozwell-agent-revision']);
+      if (pinnedRevision !== undefined && pinnedRevision.replace(/^"|"$/g, '') !== String(agent.revision)) {
+        reply.code(409);
+        reply.header('X-Ozwell-Agent-Revision', String(agent.revision));
+        return createError(
+          `Agent revision ${pinnedRevision} is not current (current: ${agent.revision})`,
+          'invalid_request_error',
+          'X-Ozwell-Agent-Revision',
+          'agent_revision_conflict',
+        );
+      }
       usageContext = {
         authType: resolvedUsageContext.authType,
         parentKeyId: resolvedUsageContext.parentKeyId,
@@ -699,6 +759,14 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       } catch (err) {
         request.log.warn({ agentId: agent.id, reason: err instanceof Error ? err.message : 'invalid' }, 'Agent mcp_servers config is invalid; MCP tools disabled for this request');
       }
+      if (body.remote_tools === 'none') {
+        mcpServers = [];
+      } else if (Array.isArray(body.allowed_remote_tools)) {
+        const allowedRemote = new Set(body.allowed_remote_tools);
+        mcpServers = mcpServers
+          .map(server => ({ ...server, tools: server.tools.filter(t => allowedRemote.has(`${server.name}/${t}`) || allowedRemote.has(t)) }))
+          .filter(server => server.tools.length > 0);
+      }
       agentConfig = {
         systemPrompt,
         allowedTools: Array.isArray(tools) && tools.length > 0
@@ -718,11 +786,53 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       };
     }
 
+    // --- Run correlation, idempotency and cancellation ---
+    const requestedRunId = headerValue(request.headers['x-ozwell-run-id']);
+    if (requestedRunId !== undefined && !RUN_ID_RE.test(requestedRunId)) {
+      reply.code(400);
+      return createError('X-Ozwell-Run-Id must be 1-128 characters of [A-Za-z0-9._:-]', 'invalid_request_error', 'X-Ozwell-Run-Id');
+    }
+    const idempotencyKey = headerValue(request.headers['idempotency-key']);
+    if (idempotencyKey !== undefined && (!idempotencyKey || idempotencyKey.length > 256)) {
+      reply.code(400);
+      return createError('Idempotency-Key must be 1-256 characters', 'invalid_request_error', 'Idempotency-Key');
+    }
+    if (idempotencyKey) {
+      const prior = lookupIdempotency(usageContext.parentKeyId, usageContext.agentId, idempotencyKey);
+      if (prior.kind === 'in_flight') {
+        reply.code(409);
+        return createError('A request with this Idempotency-Key is still in progress', 'invalid_request_error', 'Idempotency-Key', 'idempotency_in_flight');
+      }
+      if (prior.kind === 'replay' && prior.run.response) {
+        request.log.info({ runId: prior.run.id, idempotencyKey }, 'Replaying stored response for repeated Idempotency-Key');
+        reply.code(prior.run.response.statusCode);
+        if (prior.run.response.contentType) reply.header('content-type', prior.run.response.contentType);
+        reply.header('Idempotent-Replayed', 'true');
+        reply.header('X-Ozwell-Run-Id', prior.run.id);
+        return reply.send(prior.run.response.body);
+      }
+    }
+    const runId = requestedRunId ?? generateId('run');
+    request.log = request.log.child({ runId });
+    reply.raw.setHeader('X-Ozwell-Run-Id', runId);
+    const run: RunRecord = startRun({
+      reply,
+      runId,
+      parentKeyId: usageContext.parentKeyId,
+      agentId: usageContext.agentId,
+      agentRevision: resolvedUsageContext.agent?.revision ?? null,
+      idempotencyKey: idempotencyKey ?? null,
+      stream: Boolean(body.stream),
+    });
+    trackReply(run, reply);
+    const runAborted = () => run.controller.signal.aborted;
+
     const recordUsage = (model: string | null, statusCode: number, response?: unknown, provider?: string | null) => {
       if (!usageContext) return;
       const usage = response && typeof response === 'object' && 'usage' in response
         ? (response as { usage?: TokenUsage }).usage
         : undefined;
+      addRunUsage(run, usage);
       try {
         recordUsageAndNotify({
           parent_key_id: usageContext.parentKeyId,
@@ -735,6 +845,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
           prompt_tokens: usage?.prompt_tokens ?? null,
           completion_tokens: usage?.completion_tokens ?? null,
           total_tokens: usage?.total_tokens ?? null,
+          run_id: runId,
         });
       } catch (err) {
         request.log.warn({ err }, 'Failed to record usage event');
@@ -819,7 +930,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
         name: m.name,
       }));
       if (agentConfig.systemPrompt) {
-        mockMessages.unshift({ role: 'system', content: agentConfig.systemPrompt });
+        injectAgentInstructions(mockMessages, agentConfig.systemPrompt);
       }
       const mockModel = agentConfig.modelPolicy.default_model || 'mock';
       const response = respondMockOrError('mock_agent', mockModel, mockMessages, stream, reply, request.headers.origin, filteredTools);
@@ -921,12 +1032,9 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       ...(m.tool_call_id && { tool_call_id: m.tool_call_id }),
     }));
 
-    // --- Agent: inject system prompt ---
+    // --- Agent: inject system prompt after the host's system messages ---
     if (agentConfig?.systemPrompt) {
-      normalizedMessages.unshift({
-        role: 'system',
-        content: agentConfig.systemPrompt,
-      });
+      injectAgentInstructions(normalizedMessages, agentConfig.systemPrompt);
     }
 
     // Direct providers always send an output cap, so the quota estimate must reserve the same number
@@ -967,7 +1075,9 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       const pageTools = (filteredTools as ToolDef[] | undefined) ?? [];
       const allTools = [...pageTools, ...session.tools] as ToolDef[];
       const loopMessages = [...normalizedMessages];
-      loopMessages.unshift({
+      let firstNonSystem = loopMessages.findIndex(m => m.role !== 'system');
+      if (firstNonSystem === -1) firstNonSystem = loopMessages.length;
+      loopMessages.splice(firstNonSystem, 0, {
         role: 'system',
         content: 'Earlier tool calls and their results in this conversation are still valid. Reuse them instead of calling the same tool again with the same arguments, unless the user asks to refresh or check again.',
       });
@@ -976,6 +1086,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       let disconnected = false;
       // request.raw.destroyed is already true once the body is read, so watch the response socket instead.
       reply.raw.once('close', () => { if (!reply.raw.writableFinished) disconnected = true; });
+      run.controller.signal.addEventListener('abort', () => { disconnected = true; }, { once: true });
       const usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
       const sse = stream ? startSse(reply, request.headers.origin) : null;
       let activeModel = model;
@@ -1014,7 +1125,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
               recordUsage(activeModel, 429, { usage }, provider);
               const quotaErr = createError(quotaExceededMessage(blocks[0], ' during tool use'), 'rate_limit_error', null, 'quota_exceeded');
               if (sse) {
-                sse.writeEvent('error', quotaErr);
+                sse.writeEvent('error', { ...quotaErr, usage });
                 sse.end();
                 return;
               }
@@ -1096,7 +1207,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
         const known = incomplete || (err instanceof Error && err.message === EMPTY_RESPONSE_MESSAGE) ? (err as Error).message : null;
         const code = incomplete ? 'response_incomplete' : undefined;
         if (sse) {
-          sse.writeEvent('error', { error: { message: known ?? 'Upstream provider request failed', type: 'server_error', ...(code && { code }) } });
+          sse.writeEvent('error', { error: { message: known ?? 'Upstream provider request failed', type: 'server_error', ...(code && { code }) }, usage });
           sse.end();
           return;
         }
@@ -1192,6 +1303,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
           const translator = createChunkTranslator({ id, model: m, created });
           const thinkBuffer = { partial: '' };
           for await (const chunk of source) {
+            if (runAborted()) break;
             for (const ccChunk of translator.translate(chunk)) {
               sse.writeData(normalizeChunkThinking(ccChunk as unknown as Record<string, unknown>, thinkBuffer));
             }
@@ -1203,7 +1315,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
           if (!terminal || terminal.status === 'failed' || terminal.status === 'error') {
             const reason = terminal?.reason || (terminal ? `Provider returned ${terminal.status}` : 'Provider stream ended without completing');
             request.log.error({ reason, provider, model: m }, 'Provider stream ended in failure');
-            sse.writeEvent('error', { error: { message: reason, type: 'server_error' } });
+            sse.writeEvent('error', { error: { message: reason, type: 'server_error' }, usage });
             return { usage, statusCode: 502 };
           }
           let hasToolCalls = translator.toolCallCount > 0;
@@ -1224,7 +1336,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
           // A cut-off tool call may carry truncated arguments, so it must not run.
           if (terminal.status === 'incomplete' && (translator.toolCallCount > 0 || (!hasToolCalls && !translator.text.trim()))) {
             request.log.warn({ provider, model: m, reason: terminal.reason, usage }, 'Provider stream incomplete with no usable output');
-            sse.writeEvent('error', { error: { message: INCOMPLETE_MESSAGE, type: 'server_error', code: 'response_incomplete' } });
+            sse.writeEvent('error', { error: { message: INCOMPLETE_MESSAGE, type: 'server_error', code: 'response_incomplete' }, usage });
             return { usage, statusCode: 502 };
           }
           if (terminal.status === 'incomplete') {
@@ -1417,6 +1529,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
             let lastFinish: string | undefined;
 
             for await (const chunk of streamResponse) {
+              if (runAborted()) break;
               latestUsage = (chunk as unknown as { usage?: TokenUsage }).usage || latestUsage;
               try {
                 const id = chunk.id as string;
@@ -1482,7 +1595,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
             if (unusable) {
               const truncated = lastFinish === 'length';
               request.log.warn({ provider, model, finishReason: lastFinish, toolCalls: sawToolCalls }, 'Gateway stream produced no usable output');
-              reply.raw.write(`event: error\ndata: ${JSON.stringify({ error: { message: truncated ? INCOMPLETE_MESSAGE : EMPTY_RESPONSE_MESSAGE, type: 'server_error', ...(truncated && { code: 'response_incomplete' }) } })}\n\n`);
+              reply.raw.write(`event: error\ndata: ${JSON.stringify(toSseErrorPayload({ error: { message: truncated ? INCOMPLETE_MESSAGE : EMPTY_RESPONSE_MESSAGE, type: 'server_error', ...(truncated && { code: 'response_incomplete' }) }, ...(latestUsage && { usage: latestUsage }) }))}\n\n`);
             } else if (lastFinish === 'length') {
               request.log.warn({ provider, model }, 'Gateway stream truncated at output limit; partial output sent');
               reply.raw.write(`event: warning\ndata: ${JSON.stringify(truncatedWarning)}\n\n`);
@@ -1645,6 +1758,44 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
     const response = respondMockOrError('llm_error', model, normalizedMessages, stream, reply, request.headers.origin, filteredTools);
     recordUsage(model, reply.statusCode, response, provider);
     return response;
+  });
+
+  // Runs are visible to the parent key that owns them, or to the agent key that started them.
+  const resolveRunForCaller = (authorization: string | undefined, runId: string) => {
+    if (!validateAuth(authorization) || !agentStore.validateKey(extractToken(authorization))) return { error: 'auth' as const };
+    const ctx = resolveRouteUsageContext(authorization);
+    const run = getRun(ctx.parentKeyId, runId);
+    if (!run || (ctx.agentId && run.agent_id !== ctx.agentId)) return { run: null };
+    return { run };
+  };
+
+  fastify.get<{ Params: { run_id: string } }>('/v1/runs/:run_id', {
+    schema: { tags: ['Runs'], summary: 'Get chat completion run status, usage and final output' },
+  }, async (request, reply) => {
+    const found = resolveRunForCaller(request.headers.authorization, request.params.run_id);
+    if ('error' in found) {
+      reply.code(401);
+      return createError('Invalid or missing API key', 'invalid_request_error', null, 'invalid_api_key');
+    }
+    if (!found.run) {
+      reply.code(404);
+      return createError('Run not found', 'invalid_request_error', null, 'run_not_found');
+    }
+    return runView(found.run);
+  });
+
+  fastify.post<{ Params: { run_id: string } }>('/v1/runs/:run_id/cancel', {
+    schema: { tags: ['Runs'], summary: 'Cancel an in-flight chat completion run' },
+  }, async (request, reply) => {
+    const found = resolveRunForCaller(request.headers.authorization, request.params.run_id);
+    if ('error' in found) {
+      reply.code(401);
+      return createError('Invalid or missing API key', 'invalid_request_error', null, 'invalid_api_key');
+    }
+    if (!found.run) return { id: request.params.run_id, status: 'unknown' };
+    const result = cancelRun(found.run, replyFor(found.run));
+    request.log.info({ runId: found.run.id, result }, 'Run cancel requested');
+    return { id: found.run.id, status: result, usage: found.run.usage };
   });
 };
 
