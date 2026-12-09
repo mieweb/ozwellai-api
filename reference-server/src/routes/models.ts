@@ -231,11 +231,14 @@ const modelsRoute: FastifyPluginAsync = async (fastify) => {
         reply.code(401);
         return createError('Agent key not found', 'invalid_request_error');
       }
-      return listResponse(agentStore.listEffectiveProviderModelsForAgent(
-        resolved.parentKey.id,
-        resolved.agent.id,
-        resolved.agent.yaml,
-      ));
+      return {
+        ...listResponse(agentStore.listEffectiveProviderModelsForAgent(
+          resolved.parentKey.id,
+          resolved.agent.id,
+          resolved.agent.yaml,
+        )),
+        mcp_enabled: agentStore.agentHasMcpServers(resolved.agent.id, resolved.agent.yaml),
+      };
     }
 
     const parentKey = agentStore.lookupApiKey(token);

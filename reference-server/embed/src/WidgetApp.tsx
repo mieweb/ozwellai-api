@@ -153,6 +153,7 @@ function normalizeEffectiveModels(payload: unknown): ProviderModelOption[] {
     : [];
   const seen = new Set<string>();
   const models: ProviderModelOption[] = [];
+  const mcpEnabled = Boolean((payload as { mcp_enabled?: unknown } | null)?.mcp_enabled);
 
   for (const item of data) {
     if (!item || typeof item !== 'object') continue;
@@ -164,7 +165,8 @@ function normalizeEffectiveModels(payload: unknown): ProviderModelOption[] {
     if (seen.has(key)) continue;
     seen.add(key);
     const id = typeof record.id === 'string' && record.id.trim() ? record.id : model;
-    const label = typeof record.label === 'string' && record.label.trim() ? record.label : model;
+    const baseLabel = typeof record.label === 'string' && record.label.trim() ? record.label : model;
+    const label = mcpEnabled && record.recommended_for_mcp === true ? `${baseLabel} (recommended)` : baseLabel;
     models.push({ provider, model, id, label, providerLabel: providerLabel(provider) });
   }
 

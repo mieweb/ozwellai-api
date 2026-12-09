@@ -1,7 +1,7 @@
 import { FastifyPluginAsync, FastifyRequest, FastifyReply } from 'fastify';
 import { createError, generateId, getKeyHint, isValidApiKey, extractToken, isAgentKey, AGENT_KEY_PREFIX, formatAgentKeyHint, envFallbackModel, isLLMBackendConfigured, isOllamaAvailable } from '../util';
 import * as yaml from 'yaml';
-import { agentStore, selectionAllows, findProviderModel, modelRecordMatches, Agent, ManagerIdentity, ManagerUser, QuotaPolicyInput, QuotaScopeType } from '../storage/agents';
+import { agentStore, selectionAllows, findProviderModel, modelRecordMatches, modelCapabilities, Agent, ManagerIdentity, ManagerUser, QuotaPolicyInput, QuotaScopeType } from '../storage/agents';
 import { getCachedModelsList, getModelsList } from './models';
 import { assertNoLiteralCredentials, discoverMcpTools, McpConfigError, McpError, parseMcpServer, parseMcpServers, referencedSecrets, SECRET_NAME_RE } from '../mcp/remote';
 
@@ -376,14 +376,31 @@ function parseAndValidate(
         reply.code(400);
         return { parsed: null, error: createError("'skills' must be an array of strings", 'invalid_request_error', 'skills') };
     }
+    let mcpServers: ReturnType<typeof parseMcpServers>;
     try {
-        assertNoLiteralCredentials(parseMcpServers(parsed.mcp_servers));
+        mcpServers = parseMcpServers(parsed.mcp_servers);
+        assertNoLiteralCredentials(mcpServers);
     } catch (err) {
         if (!(err instanceof McpConfigError)) throw err;
         reply.code(400);
         return { parsed: null, error: createError(err.message, 'invalid_request_error', 'mcp_servers') };
     }
+    const yamlModel = (parsed as { model?: unknown }).model;
+    if (mcpServers.length && typeof yamlModel === 'string' && yamlModel.trim()
+        && !modelCapabilities(yamlModel).supports_tool_calls) {
+        reply.code(400);
+        return { parsed: null, error: mcpModelError(yamlModel.trim(), 'model') };
+    }
     return { parsed, error: null };
+}
+
+function mcpModelError(model: string, param: string) {
+    return createError(
+        `${model} does not reliably support tool calls, so it cannot be used by an agent with MCP servers connected. Choose a tool-capable model.`,
+        'invalid_request_error',
+        param,
+        'model_not_tool_capable',
+    );
 }
 
 /**
@@ -1564,6 +1581,14 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
                 'default_model',
                 'default_model_not_allowed'
             );
+        }
+        if (agentStore.agentHasMcpServers(request.params.agent_id)) {
+            const incompatible = [defaultModel?.model, ...allowedModels.map(item => item.model)]
+                .find((model): model is string => Boolean(model) && !modelCapabilities(model as string).supports_tool_calls);
+            if (incompatible) {
+                reply.code(400);
+                return mcpModelError(incompatible, incompatible === defaultModel?.model ? 'default_model' : 'allowed_models');
+            }
         }
         const policy = agentStore.setAgentModelPolicy(
             request.params.agent_id,
