@@ -9,6 +9,11 @@ interface DbAgentRow {
     parent_key: string;
     yaml: string;
     created_at: number;
+    updated_at: number | null;
+    created_by: string | null;
+    revision: number | null;
+    enabled: number | null;
+    archived: number | null;
 }
 
 interface DbManagerUserRow {
@@ -113,6 +118,7 @@ export function initializeAuthTables(db: Database.Database): void {
     ensureColumn(db, 'api_keys', 'revoked_reason', 'TEXT');
     ensureColumn(db, 'api_keys', 'replaced_by_key_id', 'TEXT');
     ensureColumn(db, 'usage_events', 'provider', 'TEXT');
+    ensureColumn(db, 'usage_events', 'run_id', 'TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON api_keys(user_id)');
     console.log('[auth] Auth tables initialized');
 }
@@ -175,6 +181,32 @@ export interface Agent {
     parent_key: string;
     yaml: string;
     created_at: number;
+    updated_at: number;
+    created_by: string | null;
+    revision: number;
+    enabled: boolean;
+    archived: boolean;
+}
+
+export interface AgentStateUpdate {
+    yaml?: string;
+    enabled?: boolean;
+    archived?: boolean;
+}
+
+function toAgent(row: DbAgentRow): Agent {
+    return {
+        id: row.id,
+        agent_key: row.agent_key,
+        parent_key: row.parent_key,
+        yaml: row.yaml,
+        created_at: row.created_at,
+        updated_at: row.updated_at ?? row.created_at,
+        created_by: row.created_by ?? null,
+        revision: row.revision ?? 1,
+        enabled: row.enabled === null || row.enabled === undefined ? true : Boolean(row.enabled),
+        archived: Boolean(row.archived),
+    };
 }
 
 export interface ManagerIdentity {
@@ -239,6 +271,7 @@ export interface UsageEventInput {
     prompt_tokens?: number | null;
     completion_tokens?: number | null;
     total_tokens?: number | null;
+    run_id?: string | null;
 }
 
 export type QuotaScopeType = 'user' | 'agent';
@@ -395,15 +428,16 @@ export class AgentStore {
         this.initTable();
 
         this.stmtInsert = this.db.prepare(`
-          INSERT INTO agents (id, agent_key, parent_key, yaml, created_at)
-          VALUES (@id, @agent_key, @parent_key, @yaml, @created_at)
+          INSERT INTO agents (id, agent_key, parent_key, yaml, created_at, updated_at, created_by, revision, enabled, archived)
+          VALUES (@id, @agent_key, @parent_key, @yaml, @created_at, @created_at, @created_by, 1, 1, 0)
         `);
         this.stmtGetByKey = this.db.prepare('SELECT * FROM agents WHERE agent_key = ?');
         this.stmtGetById = this.db.prepare('SELECT * FROM agents WHERE id = ?');
         this.stmtListByParent = this.db.prepare('SELECT * FROM agents WHERE parent_key = ?');
         this.stmtUpdate = this.db.prepare(`
-          UPDATE agents SET yaml = @yaml
-          WHERE id = @id AND parent_key = @parent_key
+          UPDATE agents SET yaml = @yaml, enabled = @enabled, archived = @archived,
+            updated_at = @updated_at, revision = COALESCE(revision, 1) + 1
+          WHERE id = @id AND parent_key = @parent_key AND COALESCE(revision, 1) = @expected_revision
         `);
         this.stmtRotateKey = this.db.prepare(`
           UPDATE agents SET agent_key = @new_key
@@ -554,6 +588,11 @@ export class AgentStore {
         UNIQUE(scope_type, scope_id, period, kind, window_start)
       );
     `);
+        ensureColumn(this.db, 'agents', 'updated_at', 'INTEGER');
+        ensureColumn(this.db, 'agents', 'created_by', 'TEXT');
+        ensureColumn(this.db, 'agents', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+        ensureColumn(this.db, 'agents', 'enabled', 'INTEGER NOT NULL DEFAULT 1');
+        ensureColumn(this.db, 'agents', 'archived', 'INTEGER NOT NULL DEFAULT 0');
         ensureColumn(this.db, 'quota_policies', 'hourly_token_limit', 'INTEGER');
         ensureColumn(this.db, 'quota_policies', 'daily_token_limit', 'INTEGER');
     }
@@ -808,7 +847,7 @@ export class AgentStore {
     getByKeyWithActiveParent(agentKey: string): { agent: Agent; parentKey: { id: string; name: string } } | null {
         const row = this.db.prepare(`
           SELECT
-            a.id, a.agent_key, a.parent_key, a.yaml, a.created_at,
+            a.*,
             k.id AS api_key_id, k.name AS api_key_name
           FROM agents a
           JOIN api_keys k ON k.id = a.parent_key
@@ -818,13 +857,7 @@ export class AgentStore {
         `).get(agentKey) as DbAgentWithParentRow | undefined;
         if (!row) return null;
         return {
-            agent: {
-                id: row.id,
-                agent_key: row.agent_key,
-                parent_key: row.parent_key,
-                yaml: row.yaml,
-                created_at: row.created_at,
-            },
+            agent: toAgent(row),
             parentKey: {
                 id: row.api_key_id,
                 name: row.api_key_name,
@@ -836,11 +869,11 @@ export class AgentStore {
         this.db.prepare(`
           INSERT INTO usage_events (
             id, parent_key_id, agent_id, auth_type, route, provider, model, status_code,
-            prompt_tokens, completion_tokens, total_tokens, created_at
+            prompt_tokens, completion_tokens, total_tokens, run_id, created_at
           )
           VALUES (
             @id, @parent_key_id, @agent_id, @auth_type, @route, @provider, @model, @status_code,
-            @prompt_tokens, @completion_tokens, @total_tokens, @created_at
+            @prompt_tokens, @completion_tokens, @total_tokens, @run_id, @created_at
           )
         `).run({
             id: generateId('usage'),
@@ -854,6 +887,7 @@ export class AgentStore {
             prompt_tokens: input.prompt_tokens ?? null,
             completion_tokens: input.completion_tokens ?? null,
             total_tokens: input.total_tokens ?? null,
+            run_id: input.run_id ?? null,
             created_at: new Date().toISOString(),
         });
     }
@@ -1279,6 +1313,10 @@ export class AgentStore {
                     created_at: now,
                 });
             }
+            this.db.prepare(`
+              UPDATE agents SET revision = COALESCE(revision, 1) + 1, updated_at = ?
+              WHERE id = ? AND parent_key = ?
+            `).run(Math.floor(Date.now() / 1000), agentId, parentKey);
         });
         save();
         return this.getAgentModelPolicy(agentId);
@@ -1695,39 +1733,57 @@ export class AgentStore {
         });
     }
 
-    createAgent(params: { id: string; agent_key: string; parent_key: string; yaml: string }): Agent {
+    createAgent(params: { id: string; agent_key: string; parent_key: string; yaml: string; created_by?: string | null }): Agent {
         const created_at = Math.floor(Date.now() / 1000);
-        this.stmtInsert.run({ ...params, created_at });
+        this.stmtInsert.run({ ...params, created_by: params.created_by ?? null, created_at });
         this.migrateAgentModelPolicyFromYaml(params.id, params.yaml);
-        return { ...params, created_at };
+        return this.getById(params.id)!;
     }
 
     getByKey(agentKey: string): Agent | null {
         const row = this.stmtGetByKey.get(agentKey) as DbAgentRow | undefined;
-        return row ?? null;
+        return row ? toAgent(row) : null;
     }
 
     getById(agentId: string): Agent | null {
         const row = this.stmtGetById.get(agentId) as DbAgentRow | undefined;
-        return row ?? null;
+        return row ? toAgent(row) : null;
     }
 
     /** Get agent only if owned by parentKey */
     getOwned(agentId: string, parentKey: string): Agent | null {
         const row = this.stmtGetOwned.get(agentId, parentKey) as DbAgentRow | undefined;
-        return row ?? null;
+        return row ? toAgent(row) : null;
     }
 
     listByParent(parentKey: string): Agent[] {
-        return this.stmtListByParent.all(parentKey) as DbAgentRow[];
+        return (this.stmtListByParent.all(parentKey) as DbAgentRow[]).map(toAgent);
     }
 
-    /** Replace the YAML blob of an owned agent. Returns updated row or null. */
-    updateAgent(agentId: string, parentKey: string, yaml: string): Agent | null {
+    /**
+     * Update an owned agent and bump its revision. Returns 'conflict' when expectedRevision
+     * is given and no longer current.
+     */
+    updateAgent(
+        agentId: string,
+        parentKey: string,
+        changes: AgentStateUpdate,
+        expectedRevision?: number,
+    ): Agent | 'conflict' | null {
         const existing = this.getOwned(agentId, parentKey);
         if (!existing) return null;
-        this.stmtUpdate.run({ id: agentId, parent_key: parentKey, yaml });
-        return { ...existing, yaml };
+        if (expectedRevision !== undefined && expectedRevision !== existing.revision) return 'conflict';
+        const result = this.stmtUpdate.run({
+            id: agentId,
+            parent_key: parentKey,
+            yaml: changes.yaml ?? existing.yaml,
+            enabled: (changes.enabled ?? existing.enabled) ? 1 : 0,
+            archived: (changes.archived ?? existing.archived) ? 1 : 0,
+            updated_at: Math.floor(Date.now() / 1000),
+            expected_revision: existing.revision,
+        });
+        if (result.changes === 0) return 'conflict';
+        return this.getOwned(agentId, parentKey);
     }
 
     /** Replace the agent_key of an owned agent. Returns updated row or null. */
