@@ -329,6 +329,9 @@ export interface ProviderModelRecord {
     source: string;
     enabled: boolean;
     last_discovered_at: string | null;
+    // Derived from the model name on read; never stored.
+    supports_tool_calls?: boolean;
+    recommended_for_mcp?: boolean;
 }
 
 export interface ProviderModelSelection {
@@ -1114,7 +1117,7 @@ export class AgentStore {
           WHERE enabled = 1
           ORDER BY rowid ASC
         `).all() as Array<Omit<ProviderModelRecord, 'enabled'> & { enabled: number }>;
-        return rows.map(row => ({ ...row, enabled: Boolean(row.enabled) }));
+        return rows.map(row => ({ ...row, enabled: Boolean(row.enabled), ...modelCapabilities(row.model) }));
     }
 
     hasProviderModelRegistry(): boolean {
@@ -1324,7 +1327,14 @@ export class AgentStore {
 
     listEffectiveProviderModelsForAgent(parentKeyId: string, agentId: string, fallbackYaml?: string | null): ProviderModelRecord[] {
         const policy = this.getAgentModelPolicy(agentId, fallbackYaml);
-        return this.listEffectiveProviderModels(parentKeyId, policy.allowed_models);
+        const models = this.listEffectiveProviderModels(parentKeyId, policy.allowed_models);
+        return this.agentHasMcpServers(agentId, fallbackYaml)
+            ? models.filter(model => model.supports_tool_calls)
+            : models;
+    }
+
+    agentHasMcpServers(agentId: string, fallbackYaml?: string | null): boolean {
+        return yamlHasMcpServers(fallbackYaml ?? this.getById(agentId)?.yaml ?? '');
     }
 
     // Levels below run in order and can only remove. The server level applies even when parentKeyId
@@ -1868,6 +1878,47 @@ export function selectionAllows(selections: ProviderModelSelection[], provider: 
     return selections.some(selection => (
         selection.provider === provider && (!selection.model || selection.model === model)
     ));
+}
+
+// Name-based allowlists: a model is only treated as tool-capable when it is known to call tools
+// reliably, because an MCP agent on an unreliable model silently skips required tool calls.
+const TOOL_CAPABLE_MODEL_PATTERNS: RegExp[] = [
+    /^gpt-4(o|\.1)?(-|$)/,
+    /^gpt-5/,
+    /^o[34](-|$)/,
+    /^o1(-\d{4}|$)/,
+    /^claude-(3|sonnet|opus|haiku)/,
+    // Ollama: exact vetted families only, so variants like `llama3.2-vision` stay excluded.
+    /^(llama3\.[123]|llama4|qwen2\.5|qwen2\.5-coder|qwen3|mistral-nemo|mistral-small(3\.\d)?|mistral-large|command-r|command-r-plus|hermes3|granite3(\.\d)?-dense|gpt-oss|firefunction-v2)(:|$)/,
+];
+const NON_TOOL_MODEL_PATTERNS: RegExp[] = [
+    /(realtime|audio|transcribe|tts|search|image|embedding|vision-preview)/,
+    /[:-]base([-_.]|$)/,
+];
+const MCP_RECOMMENDED_MODEL_PATTERNS: RegExp[] = [
+    /^gpt-4o(-\d|$)/,
+    /^gpt-4\.1(-\d|$)/,
+    /^gpt-5(?!.*nano)/,
+    /^claude-(3-5-sonnet|3-7-sonnet|sonnet-4|opus-4)/,
+];
+
+export function modelCapabilities(model: string): { supports_tool_calls: boolean; recommended_for_mcp: boolean } {
+    const name = model.trim().toLowerCase().split('/').pop() ?? '';
+    const supports = TOOL_CAPABLE_MODEL_PATTERNS.some(pattern => pattern.test(name))
+        && !NON_TOOL_MODEL_PATTERNS.some(pattern => pattern.test(name));
+    return {
+        supports_tool_calls: supports,
+        recommended_for_mcp: supports && MCP_RECOMMENDED_MODEL_PATTERNS.some(pattern => pattern.test(name)),
+    };
+}
+
+export function yamlHasMcpServers(agentYaml: string): boolean {
+    try {
+        const value = yaml.parse(agentYaml) as { mcp_servers?: unknown } | null;
+        return Array.isArray(value?.mcp_servers) && value.mcp_servers.length > 0;
+    } catch {
+        return false;
+    }
 }
 
 function modelPolicyFromYaml(agentYaml: string): AgentModelPolicy {

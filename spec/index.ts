@@ -54,6 +54,9 @@ export const ModelSchema = z.object({
   object: z.literal('model'),
   created: z.number(),
   owned_by: z.string(),
+  // Ozwell extensions: agents with MCP servers only offer tool-capable models.
+  supports_tool_calls: z.boolean().optional(),
+  recommended_for_mcp: z.boolean().optional(),
 });
 
 export const ErrorSchema = z.object({

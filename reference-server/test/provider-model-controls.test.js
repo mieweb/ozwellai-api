@@ -185,6 +185,124 @@ test('provider models — discovery populates provider-aware registry and effect
     }
 });
 
+test('provider models — agents with MCP servers only offer tool-capable models', async () => {
+    const gateway = await startGateway({
+        openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-3.5-turbo-instruct'],
+        ollama: ['llama2', 'llama3.1:8b-instruct-q4_K_M', 'qwen2.5-coder:3b-base-q8_0', 'llama3.2-vision:11b'],
+    });
+    const { server, tmp, dbPath } = startServer({
+        extraEnv: { LLM_BASE_URL: gateway.baseURL, LLM_API_KEY: 'test-key', LLM_PROVIDER: 'openai' },
+    });
+    const mcpYaml = (model) => `name: MCP Agent
+instructions: Use tools.
+${model ? `model: ${model}\n` : ''}mcp_servers:
+  - name: notes
+    url: https://mcp.example.test/mcp
+`;
+    const effectiveFor = async (agentKey) => {
+        const res = await fetch(`${BASE}/v1/models/effective`, { headers: { Authorization: `Bearer ${agentKey}` } });
+        assert.equal(res.status, 200);
+        return res.json();
+    };
+    try {
+        await waitForServer(server, BASE);
+        await fetch(`${BASE}/v1/manager/me`, { headers: HEADERS });
+        assert.equal((await fetch(`${BASE}/v1/manager/models`, { headers: HEADERS })).status, 200);
+        const key = activeKey(dbPath);
+
+        const all = await (await fetch(`${BASE}/v1/models/effective`, { headers: { Authorization: `Bearer ${key.key}` } })).json();
+        const caps = Object.fromEntries(all.data.map(m => [m.model, [m.supports_tool_calls, m.recommended_for_mcp]]));
+        assert.deepEqual(caps, {
+            'gpt-4o-mini': [true, false],
+            'gpt-4o': [true, true],
+            'gpt-3.5-turbo-instruct': [false, false],
+            llama2: [false, false],
+            'llama3.1:8b-instruct-q4_K_M': [true, false],
+            'qwen2.5-coder:3b-base-q8_0': [false, false],
+            'llama3.2-vision:11b': [false, false],
+        });
+
+        // Without MCP servers every model stays available.
+        let res = await fetch(`${BASE}/v1/manager/agents`, { method: 'POST', headers: H_YAML, body: 'name: Plain\ninstructions: Hi\n' });
+        assert.equal(res.status, 201);
+        const plain = await effectiveFor((await res.json()).agent_key);
+        assert.equal(plain.mcp_enabled, false);
+        assert.equal(plain.data.length, 7);
+
+        // Adding MCP servers is refused while the stored policy pins an incompatible model.
+        const plainId = (await (await fetch(`${BASE}/v1/manager/agents`, { headers: HEADERS })).json()).data[0].id;
+        res = await fetch(`${BASE}/v1/manager/agents/${plainId}/model-policy`, {
+            method: 'PUT',
+            headers: H_JSON,
+            body: JSON.stringify({ default_model: { provider: 'ollama', model: 'llama2' } }),
+        });
+        assert.equal(res.status, 200);
+        const current = await fetch(`${BASE}/v1/manager/agents/${plainId}`, { headers: HEADERS });
+        res = await fetch(`${BASE}/v1/manager/agents/${plainId}`, {
+            method: 'PUT',
+            headers: { ...H_YAML, 'If-Match': current.headers.get('etag') },
+            body: mcpYaml(null).replace('MCP Agent', 'Plain'),
+        });
+        assert.equal(res.status, 400);
+        assert.equal((await res.json()).error.code, 'model_not_tool_capable');
+
+        // Policy checks hide other tenants' agents behind 404.
+        res = await fetch(`${BASE}/v1/manager/agents/agent_missing/model-policy`, {
+            method: 'PUT',
+            headers: H_JSON,
+            body: JSON.stringify({ default_model: { provider: 'ollama', model: 'llama2' } }),
+        });
+        assert.equal(res.status, 404);
+
+        // An MCP agent cannot pin a model that does not support tool calls.
+        res = await fetch(`${BASE}/v1/manager/agents`, { method: 'POST', headers: H_YAML, body: mcpYaml('llama2') });
+        assert.equal(res.status, 400);
+        assert.equal((await res.json()).error.code, 'model_not_tool_capable');
+
+        res = await fetch(`${BASE}/v1/manager/agents`, { method: 'POST', headers: H_YAML, body: mcpYaml(null) });
+        assert.equal(res.status, 201);
+        const { agent_id, agent_key } = await res.json();
+        const mcp = await effectiveFor(agent_key);
+        assert.equal(mcp.mcp_enabled, true);
+        assert.deepEqual(mcp.data.map(m => m.model), ['gpt-4o-mini', 'gpt-4o', 'llama3.1:8b-instruct-q4_K_M']);
+
+        // Policy updates are validated against tool capability.
+        res = await fetch(`${BASE}/v1/manager/agents/${agent_id}/model-policy`, {
+            method: 'PUT',
+            headers: H_JSON,
+            body: JSON.stringify({ allowed_models: [{ provider: 'ollama', model: 'llama2' }] }),
+        });
+        assert.equal(res.status, 400);
+        assert.equal((await res.json()).error.code, 'model_not_tool_capable');
+
+        // A single recommended model can be pinned.
+        res = await fetch(`${BASE}/v1/manager/agents/${agent_id}/model-policy`, {
+            method: 'PUT',
+            headers: H_JSON,
+            body: JSON.stringify({
+                default_model: { provider: 'openai', model: 'gpt-4o' },
+                allowed_models: [{ provider: 'openai', model: 'gpt-4o' }],
+            }),
+        });
+        assert.equal(res.status, 200);
+        assert.deepEqual((await effectiveFor(agent_key)).data.map(m => m.model), ['gpt-4o']);
+
+        // Chat rejects an incompatible model for the MCP agent before calling the gateway.
+        const chatsBefore = gateway.getChatCount();
+        res = await fetch(`${BASE}/v1/chat/completions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${agent_key}` },
+            body: JSON.stringify({ model: 'llama2', provider: 'ollama', messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        assert.equal(res.status, 403);
+        assert.equal((await res.json()).error.code, 'model_not_allowed');
+        assert.equal(gateway.getChatCount(), chatsBefore);
+    } finally {
+        stopServer(server, tmp);
+        await gateway.close();
+    }
+});
+
 test('provider models — parent and agent restrictions narrow consumer choices', async () => {
     const { server, tmp, dbPath } = startServer({ admin: true });
     try {
