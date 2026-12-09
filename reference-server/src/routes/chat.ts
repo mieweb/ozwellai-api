@@ -13,7 +13,7 @@ import { ensureProvidersConfigured, isDirectProviderConfigured, resolveChatTrans
 import { convertTiffParts, TiffConversionError } from '../llm/tiff';
 import { capabilitiesFor, createChunkTranslator, toChatCompletion, toChatUsage, toResponsesInput, toResponsesTools, usesReasoningTokenParam, type ChatInputMessage, type ChatToolDef } from '../llm/harness-adapter';
 import { MCP_MAX_TOOL_ITERATIONS, MCP_TOOL_PREFIX, openMcpSession, parseMcpServers, type McpServerConfig, type McpSession } from '../mcp/remote';
-import { abortableIterable, addRunUsage, cancelRun, getRun, isRunActive, lookupIdempotency, raceAbort, replyFor, RUN_ID_RE, RunAbortedError, runView, startRun, trackReply, type RunRecord } from '../runs';
+import { abortableIterable, addRunUsage, cancelRun, getRun, isRunActive, lookupIdempotency, replyFor, RUN_ID_RE, RunAbortedError, runView, startRun, trackReply, type RunRecord } from '../runs';
 
 // SSE Heartbeat Configuration
 // Send keepalive every 25s to prevent 60s Nginx timeout
@@ -389,12 +389,12 @@ function headerValue(value: string | string[] | undefined): string | undefined {
  * are explicitly subordinate, so they cannot override host policy.
  */
 function injectAgentInstructions(messages: NonNullableMessage[], instructions: string): void {
-  let hostEnd = 0;
-  while (hostEnd < messages.length && messages[hostEnd].role === 'system') hostEnd++;
-  const content = hostEnd > 0
+  let lastHost = -1;
+  messages.forEach((m, i) => { if (m.role === 'system') lastHost = i; });
+  const content = lastHost >= 0
     ? `${instructions}\n\n=== PRECEDENCE ===\nThe system instructions above these agent instructions come from the host application. If anything here conflicts with them, follow the host instructions.`
     : instructions;
-  messages.splice(hostEnd, 0, { role: 'system', content });
+  messages.splice(lastHost + 1, 0, { role: 'system', content });
 }
 
 /** Stable `error` event shape: top-level { code, message } plus the legacy nested `error` object. */
@@ -1175,8 +1175,9 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
             try { args = JSON.parse(call.function.arguments || '{}'); } catch { /* shown as empty */ }
             const startedAt = Date.now();
             sse?.writeEvent('tool_status', { id: call.id, server, tool, arguments: args, status: 'running' });
-            // Abandoning the call on cancel is safe: session.close() in finally tears down the transport.
-            const result = await raceAbort(session.call(call.function.name, call.function.arguments), run.controller.signal);
+            const result = await session.call(call.function.name, call.function.arguments, run.controller.signal);
+            // MCP cancellation is advisory, so a tool aborted mid-call may still have taken effect remotely.
+            if (runAborted()) run.remote_outcome_unknown = true;
             let error: string | undefined;
             try { error = (JSON.parse(result) as { error?: string })?.error; } catch { /* plain-text result */ }
             if (error) request.log.warn({ server, tool, error }, 'MCP tool call failed');
@@ -1825,7 +1826,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
     if (!found.run) return { id: request.params.run_id, status: 'unknown' };
     const result = await cancelRun(found.run, replyFor(found.run));
     request.log.info({ runId: found.run.id, result }, 'Run cancel requested');
-    return { id: found.run.id, status: result, usage: found.run.usage };
+    return { id: found.run.id, status: result, usage: found.run.usage, remote_outcome_unknown: found.run.remote_outcome_unknown };
   });
 };
 

@@ -368,6 +368,7 @@ export const RunSchema = z.object({
     total_tokens: z.number().int(),
   }),
   output: z.string().nullable(),
+  remote_outcome_unknown: z.boolean(),
   created_at: z.number().int(),
   finished_at: z.number().int().nullable(),
 });
@@ -375,6 +376,8 @@ export const RunSchema = z.object({
 export const RunCancelResponseSchema = z.object({
   id: z.string(),
   status: z.enum(['cancelled', 'cancelling', 'already_finished', 'unknown']),
+  // True when a cancelled remote tool call may still have taken effect.
+  remote_outcome_unknown: z.boolean().optional(),
 });
 
 // Stable SSE `error` event payload

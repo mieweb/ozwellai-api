@@ -32,6 +32,8 @@ export interface RunRecord {
     // Number of registries (runs, idempotency) holding this record.
     refs: number;
     idempotent: boolean;
+    // Set when cancel interrupted a remote tool call whose side effects cannot be confirmed.
+    remote_outcome_unknown: boolean;
     isSettled: boolean;
     settled: Promise<void>;
     settle: () => void;
@@ -156,6 +158,7 @@ export function startRun(params: {
         bytes: 0,
         refs: 0,
         idempotent: false,
+        remote_outcome_unknown: false,
         isSettled: false,
         settled,
         settle: () => {
@@ -351,6 +354,7 @@ export function runView(run: RunRecord) {
         agent_revision: run.agent_revision,
         status_code: run.status_code,
         usage: run.usage,
+        remote_outcome_unknown: run.remote_outcome_unknown,
         output: isActive(run) ? null : runOutput(run),
         created_at: run.created_at,
         finished_at: run.finished_at,

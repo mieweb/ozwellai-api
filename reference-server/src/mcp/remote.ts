@@ -233,7 +233,7 @@ const guardedFetch: typeof fetch = async (input, init) => {
 
 export interface McpConnection {
     listTools(): Promise<McpToolInfo[]>;
-    callTool(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }>;
+    callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<{ text: string; isError: boolean }>;
     close(): Promise<void>;
 }
 
@@ -270,9 +270,10 @@ export async function connectMcpServer(server: McpServerConfig, secrets: Record<
                 throw new McpError(`MCP server '${server.name}' tools/list failed: ${describeError(err)}`, server.name);
             }
         },
-        async callTool(name, args) {
+        async callTool(name, args, signal) {
             try {
-                const result = await client.callTool({ name, arguments: args }, undefined, { timeout: MCP_TIMEOUT_MS });
+                // The SDK sends notifications/cancelled to the server when the signal fires.
+                const result = await client.callTool({ name, arguments: args }, undefined, { timeout: MCP_TIMEOUT_MS, signal });
                 const content = Array.isArray(result.content) ? result.content : [];
                 const text = content
                     .map((c: { type?: string; text?: string }) => (c.type === 'text' && typeof c.text === 'string' ? c.text : JSON.stringify(c)))
@@ -308,7 +309,7 @@ export interface McpSession {
     tools: ChatTool[];
     isMcpTool(name: string): boolean;
     describe(exposedName: string): { server: string; tool: string } | null;
-    call(exposedName: string, rawArgs: string): Promise<string>;
+    call(exposedName: string, rawArgs: string, signal?: AbortSignal): Promise<string>;
     close(): Promise<void>;
 }
 
@@ -371,7 +372,7 @@ export async function openMcpSession(
             const route = routes.get(name);
             return route ? { server: route.server, tool: route.tool } : null;
         },
-        async call(exposedName, rawArgs) {
+        async call(exposedName, rawArgs, signal) {
             const route = routes.get(exposedName);
             if (!route) return JSON.stringify({ error: `Tool '${exposedName}' is not available` });
             let args: Record<string, unknown> = {};
@@ -382,7 +383,7 @@ export async function openMcpSession(
                 return JSON.stringify({ error: 'Tool arguments were not valid JSON' });
             }
             try {
-                const result = await route.conn.callTool(route.tool, args);
+                const result = await route.conn.callTool(route.tool, args, signal);
                 return result.isError ? JSON.stringify({ error: result.text || 'Tool returned an error' }) : result.text;
             } catch (err) {
                 onError(err instanceof McpError ? err : new McpError(`MCP tool '${route.tool}' failed`, ''));
