@@ -1888,10 +1888,12 @@ const TOOL_CAPABLE_MODEL_PATTERNS: RegExp[] = [
     /^o[34](-|$)/,
     /^o1(-\d{4}|$)/,
     /^claude-(3|sonnet|opus|haiku)/,
-    /^(llama3\.[123]|llama4|qwen2\.5|qwen3|mistral-nemo|mistral-small|mistral-large|command-r|hermes3|granite3|gpt-oss|firefunction)/,
+    // Ollama: exact vetted families only, so variants like `llama3.2-vision` stay excluded.
+    /^(llama3\.[123]|llama4|qwen2\.5|qwen2\.5-coder|qwen3|mistral-nemo|mistral-small(3\.\d)?|mistral-large|command-r|command-r-plus|hermes3|granite3(\.\d)?-dense|gpt-oss|firefunction-v2)(:|$)/,
 ];
 const NON_TOOL_MODEL_PATTERNS: RegExp[] = [
     /(realtime|audio|transcribe|tts|search|image|embedding|vision-preview)/,
+    /[:-]base([-_.]|$)/,
 ];
 const MCP_RECOMMENDED_MODEL_PATTERNS: RegExp[] = [
     /^gpt-4o(-\d|$)/,

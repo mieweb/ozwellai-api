@@ -188,7 +188,7 @@ test('provider models — discovery populates provider-aware registry and effect
 test('provider models — agents with MCP servers only offer tool-capable models', async () => {
     const gateway = await startGateway({
         openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-3.5-turbo-instruct'],
-        ollama: ['llama2', 'llama3.1:8b-instruct-q4_K_M'],
+        ollama: ['llama2', 'llama3.1:8b-instruct-q4_K_M', 'qwen2.5-coder:3b-base-q8_0', 'llama3.2-vision:11b'],
     });
     const { server, tmp, dbPath } = startServer({
         extraEnv: { LLM_BASE_URL: gateway.baseURL, LLM_API_KEY: 'test-key', LLM_PROVIDER: 'openai' },
@@ -218,6 +218,8 @@ ${model ? `model: ${model}\n` : ''}mcp_servers:
             'gpt-3.5-turbo-instruct': [false, false],
             llama2: [false, false],
             'llama3.1:8b-instruct-q4_K_M': [true, false],
+            'qwen2.5-coder:3b-base-q8_0': [false, false],
+            'llama3.2-vision:11b': [false, false],
         });
 
         // Without MCP servers every model stays available.
@@ -225,7 +227,7 @@ ${model ? `model: ${model}\n` : ''}mcp_servers:
         assert.equal(res.status, 201);
         const plain = await effectiveFor((await res.json()).agent_key);
         assert.equal(plain.mcp_enabled, false);
-        assert.equal(plain.data.length, 5);
+        assert.equal(plain.data.length, 7);
 
         // Adding MCP servers is refused while the stored policy pins an incompatible model.
         const plainId = (await (await fetch(`${BASE}/v1/manager/agents`, { headers: HEADERS })).json()).data[0].id;
