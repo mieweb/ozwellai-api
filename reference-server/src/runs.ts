@@ -269,7 +269,13 @@ export async function cancelRun(run: RunRecord, reply: FastifyReply | null): Pro
     const timedOut = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(true), CANCEL_CONFIRM_MS); });
     const unconfirmed = await Promise.race([run.settled.then(() => false), timedOut]);
     clearTimeout(timer);
-    return unconfirmed ? 'cancelling' : 'cancelled';
+    if (unconfirmed) return 'cancelling';
+    // settle() may have run before this cancel, so it never saw the 'cancelling' state.
+    if (run.status === 'cancelling') {
+        run.status = 'cancelled';
+        run.finished_at = Math.floor(Date.now() / 1000);
+    }
+    return 'cancelled';
 }
 
 export class RunAbortedError extends Error {
