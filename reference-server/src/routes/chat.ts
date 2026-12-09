@@ -807,7 +807,7 @@ const chatRoute: FastifyPluginAsync = async (fastify) => {
       }
       if (prior.kind === 'unavailable') {
         reply.code(409);
-        return createError('The original result for this Idempotency-Key is too large to replay; it will not be re-executed', 'invalid_request_error', 'Idempotency-Key', 'idempotency_result_unavailable');
+        return createError('The original request for this Idempotency-Key did not complete with a replayable response (interrupted, cancelled or too large); it will not be re-executed', 'invalid_request_error', 'Idempotency-Key', 'idempotency_result_unavailable');
       }
       if (prior.kind === 'replay' && prior.run.response) {
         request.log.info({ runId: prior.run.id, idempotencyKey }, 'Replaying stored response for repeated Idempotency-Key');

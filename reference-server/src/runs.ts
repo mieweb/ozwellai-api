@@ -24,7 +24,7 @@ export interface RunRecord {
     created_at: number;
     finished_at: number | null;
     controller: AbortController;
-    response: { statusCode: number; contentType: string | undefined; body: string } | null;
+    response: { statusCode: number; contentType: string | undefined; body: string; complete: boolean } | null;
     stream: boolean;
     // True when the response exceeded the capture budget and cannot be replayed.
     overflow: boolean;
@@ -118,7 +118,7 @@ export function lookupIdempotency(parentKeyId: string | null, agentId: string | 
     const run = idempotency.get(`${parentKeyId ?? '-'}:${agentId ?? '-'}:${key}`);
     if (!run) return { kind: 'new' };
     if (isActive(run)) return { kind: 'in_flight', run };
-    if (run.overflow || !run.response) return { kind: 'unavailable', run };
+    if (run.overflow || !run.response || !run.response.complete) return { kind: 'unavailable', run };
     return { kind: 'replay', run };
 }
 
@@ -226,6 +226,8 @@ export function startRun(params: {
             statusCode: raw.statusCode,
             contentType: raw.getHeader('content-type') as string | undefined,
             body,
+            // False when the client disconnected or the run was cancelled mid-response.
+            complete: raw.writableFinished && run.status === 'running',
         };
         run.status_code = raw.statusCode;
         if (run.status !== 'running') return;
