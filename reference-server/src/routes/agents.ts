@@ -1,7 +1,7 @@
 import { FastifyPluginAsync, FastifyRequest, FastifyReply } from 'fastify';
 import { createError, generateId, getKeyHint, isValidApiKey, extractToken, isAgentKey, AGENT_KEY_PREFIX, formatAgentKeyHint, envFallbackModel, isLLMBackendConfigured, isOllamaAvailable } from '../util';
 import * as yaml from 'yaml';
-import { agentStore, selectionAllows, findProviderModel, modelRecordMatches, modelCapabilities, Agent, ManagerIdentity, ManagerUser, QuotaPolicyInput, QuotaScopeType } from '../storage/agents';
+import { agentStore, selectionAllows, findProviderModel, modelRecordMatches, modelCapabilities, yamlHasMcpServers, Agent, ManagerIdentity, ManagerUser, QuotaPolicyInput, QuotaScopeType } from '../storage/agents';
 import { getCachedModelsList, getModelsList } from './models';
 import { assertNoLiteralCredentials, discoverMcpTools, McpConfigError, McpError, parseMcpServer, parseMcpServers, referencedSecrets, SECRET_NAME_RE } from '../mcp/remote';
 
@@ -376,22 +376,27 @@ function parseAndValidate(
         reply.code(400);
         return { parsed: null, error: createError("'skills' must be an array of strings", 'invalid_request_error', 'skills') };
     }
-    let mcpServers: ReturnType<typeof parseMcpServers>;
     try {
-        mcpServers = parseMcpServers(parsed.mcp_servers);
-        assertNoLiteralCredentials(mcpServers);
+        assertNoLiteralCredentials(parseMcpServers(parsed.mcp_servers));
     } catch (err) {
         if (!(err instanceof McpConfigError)) throw err;
         reply.code(400);
         return { parsed: null, error: createError(err.message, 'invalid_request_error', 'mcp_servers') };
     }
-    const yamlModel = (parsed as { model?: unknown }).model;
-    if (mcpServers.length && typeof yamlModel === 'string' && yamlModel.trim()
-        && !modelCapabilities(yamlModel).supports_tool_calls) {
-        reply.code(400);
-        return { parsed: null, error: mcpModelError(yamlModel.trim(), 'model') };
-    }
     return { parsed, error: null };
+}
+
+// Checks the policy the agent will actually run with: the DB policy when one exists, else the YAML's.
+function mcpPolicyError(agentId: string, yamlInput: string) {
+    if (!yamlHasMcpServers(yamlInput)) return null;
+    const policy = agentStore.getAgentModelPolicy(agentId, yamlInput);
+    if (policy.default_model && !modelCapabilities(policy.default_model).supports_tool_calls) {
+        return mcpModelError(policy.default_model, policy.source === 'db' ? 'default_model' : 'model');
+    }
+    const restricted = policy.allowed_models.find(item => item.model && !modelCapabilities(item.model).supports_tool_calls);
+    return restricted?.model
+        ? mcpModelError(restricted.model, policy.source === 'db' ? 'allowed_models' : 'allowedModels')
+        : null;
 }
 
 function mcpModelError(model: string, param: string) {
@@ -650,6 +655,12 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
 
             const validation = parseAndValidate(yamlInput, reply);
             if (validation.error) return validation.error;
+            const agentId = generateId('agent');
+            const policyError = mcpPolicyError(agentId, yamlInput);
+            if (policyError) {
+                reply.code(400);
+                return policyError;
+            }
 
             const secretsInput = extractSecrets(request.body);
             if (secretsInput.error !== null) {
@@ -663,7 +674,7 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
             }
 
             const agent = agentStore.createAgent({
-                id: generateId('agent'),
+                id: agentId,
                 agent_key: generateAgentKey(),
                 parent_key: parentKey,
                 yaml: yamlInput,
@@ -747,6 +758,11 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
             if (!existing) {
                 reply.code(404);
                 return createError('Agent not found', 'invalid_request_error');
+            }
+            const policyError = yamlInput ? mcpPolicyError(agent_id, yamlInput) : null;
+            if (policyError) {
+                reply.code(400);
+                return policyError;
             }
             const missing = missingSecrets(parsedYaml ?? parseAgentYaml(existing.yaml), agentStore.listAgentSecretNames(agent_id), secretsInput.secrets);
             if (missing.length) {
@@ -1582,7 +1598,12 @@ const agentsRoute: FastifyPluginAsync = async (fastify) => {
                 'default_model_not_allowed'
             );
         }
-        if (agentStore.agentHasMcpServers(request.params.agent_id)) {
+        const owned = agentStore.getOwned(request.params.agent_id, parentKey);
+        if (!owned) {
+            reply.code(404);
+            return createError('Agent not found', 'invalid_request_error');
+        }
+        if (agentStore.agentHasMcpServers(owned.id, owned.yaml)) {
             const incompatible = [defaultModel?.model, ...allowedModels.map(item => item.model)]
                 .find((model): model is string => Boolean(model) && !modelCapabilities(model as string).supports_tool_calls);
             if (incompatible) {

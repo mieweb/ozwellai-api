@@ -1891,7 +1891,7 @@ const TOOL_CAPABLE_MODEL_PATTERNS: RegExp[] = [
     /^(llama3\.[123]|llama4|qwen2\.5|qwen3|mistral-nemo|mistral-small|mistral-large|command-r|hermes3|granite3|gpt-oss|firefunction)/,
 ];
 const NON_TOOL_MODEL_PATTERNS: RegExp[] = [
-    /(instruct|realtime|audio|transcribe|tts|search|image|embedding|vision-preview)/,
+    /(realtime|audio|transcribe|tts|search|image|embedding|vision-preview)/,
 ];
 const MCP_RECOMMENDED_MODEL_PATTERNS: RegExp[] = [
     /^gpt-4o(-\d|$)/,
