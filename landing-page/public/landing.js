@@ -36,7 +36,9 @@
       this.header = document.querySelector('.ozwell-chat-header');
 
       if (!this.button || !this.wrapper || !this.header) {
-        console.error('Chat wrapper elements not found');
+        const missing = [['#ozwell-chat-button', this.button], ['#ozwell-chat-wrapper', this.wrapper], ['.ozwell-chat-header', this.header]]
+          .filter(([, el]) => !el).map(([sel]) => sel);
+        console.error(`[landing.js] Chat wrapper not initialized; missing elements: ${missing.join(', ')}`);
         return;
       }
 
@@ -233,7 +235,9 @@
     const eventLog = document.getElementById('event-log');
 
     if (!nameInput || !addressInput || !zipInput || !eventLog) {
-      console.error('[landing.js] Required elements not found');
+      const missing = Object.entries({ '#input-name': nameInput, '#input-address': addressInput, '#input-zip': zipInput, '#event-log': eventLog })
+        .filter(([, el]) => !el).map(([sel]) => sel);
+      console.error(`[landing.js] Form demo not initialized; missing elements: ${missing.join(', ')}`);
       return;
     }
 

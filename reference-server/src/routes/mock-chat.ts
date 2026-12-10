@@ -143,7 +143,7 @@ function generateMockResponseForMessage(userMessage: string, hasToolResult: bool
     } else {
       return {
         role: 'assistant',
-        content: `Sorry, there was an error: ${toolResult.error || 'Unknown error'}`
+        content: `Sorry, the update did not go through: ${toolResult.error || 'the page tool failed without reporting a reason'}`
       };
     }
   }

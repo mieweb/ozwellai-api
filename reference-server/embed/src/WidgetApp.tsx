@@ -1093,7 +1093,7 @@ export function WidgetApp() {
     } catch (error) {
       const message = error instanceof DOMException && error.name === 'TimeoutError'
         ? 'The assistant took too long to respond. Please try again.'
-        : error instanceof Error ? error.message : 'Unexpected error';
+        : error instanceof Error ? error.message : `Chat request failed: ${String(error)}`;
       reportClientError({ kind: 'chat', message: `Chat request failed: ${chatFailureCategory(error)}` });
       if (assistantMessageId) {
         // Server-side tools may have already run; keep their cards and drop only the partial text.

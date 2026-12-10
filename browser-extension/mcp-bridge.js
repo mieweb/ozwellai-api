@@ -50,7 +50,7 @@
       }
       if (data.method === 'ping') { reply({}); return; }
       if (data.method !== 'tools/list' && data.method !== 'tools/call') {
-        post({ jsonrpc: '2.0', id: data.id, error: { code: -32601, message: 'Unknown method.' } });
+        post({ jsonrpc: '2.0', id: data.id, error: { code: -32601, message: `Unsupported method "${String(data.method)}". Supported: initialize, ping, tools/list, tools/call.` } });
         return;
       }
       const key = keyFor(data.id);
@@ -61,14 +61,14 @@
       request.timer = setTimeout(() => {
         if (pending.get(key) !== request) return;
         stop(request);
-        if (!disposed) post({ jsonrpc: '2.0', id: data.id, error: { code: -32000, message: 'Page tool request timed out.' } });
+        if (!disposed) post({ jsonrpc: '2.0', id: data.id, error: { code: -32000, message: data.method === 'tools/call' ? `Page tool "${String(data.params?.name)}" timed out after 29s.` : 'Listing page tools timed out after 29s.' } });
       }, 29000);
       Promise.resolve().then(async () => {
         const tools = await discover(request.controller.signal);
         if (data.method === 'tools/list') return { tools };
         const name = data.params?.name;
         const definition = tools.find(tool => tool.name === name);
-        if (!definition || !callTool) throw Object.assign(new Error('Unknown or unavailable page tool.'), { code: -32602 });
+        if (!definition || !callTool) throw Object.assign(new Error(`Page tool "${String(name)}" is not available on this page.`), { code: -32602 });
         if (!isAuthorized() || request.controller.signal.aborted) throw new Error('Page access is no longer available.');
         return callTool(name.slice(PREFIX.length), data.params?.arguments ?? {}, { signal: request.controller.signal });
       }).then(result => {
@@ -82,7 +82,7 @@
         if (disposed || pending.get(key) !== request || request.generation !== generation || request.controller.signal.aborted) return;
         clearTimeout(request.timer);
         pending.delete(key);
-        post({ jsonrpc: '2.0', id: data.id, error: { code: error.code || -32000, message: error.message || 'Page tool failed.' } });
+        post({ jsonrpc: '2.0', id: data.id, error: { code: error.code || -32000, message: error.message || (data.method === 'tools/call' ? `Page tool "${String(data.params?.name)}" failed without an error message.` : 'Listing page tools failed without an error message.') } });
       });
     }
 

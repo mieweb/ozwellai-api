@@ -55,7 +55,7 @@ function createConnection({ initialize, validateReady, onStateChange, heartbeat 
     const request = pending.get(message.id);
     if (!request) return;
     if (message.type === 'result') request.finish(null, message.result);
-    else if (message.type === 'error') request.finish(new Error(message.error?.message || 'Page tool failed.'));
+    else if (message.type === 'error') request.finish(new Error(message.error?.message || 'Page tool failed without an error message.'));
   }
 
   function bind(nextPort, hello) {
