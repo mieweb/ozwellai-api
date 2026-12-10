@@ -103,7 +103,9 @@ export function AuthGate({ apiOrigin, autoFocus = false, onAuthenticated, allowU
       if (data.session_token) {
         onAuthenticated({ key: data.session_token, source: 'session' });
       } else {
-        setError(`Sign-in failed (${data.error || 'unknown'})`);
+        setError(data.error
+          ? `Sign-in failed (${data.error}).`
+          : 'Sign-in failed: the sign-in window returned no session. Please try again.');
       }
     }
     window.addEventListener('message', onMessage);

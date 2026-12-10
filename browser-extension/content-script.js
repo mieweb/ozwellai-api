@@ -112,9 +112,9 @@
         clearTimeout(request.timer);
         connection.pending.delete(message.id);
         send({ type: error ? 'error' : 'result', session: connection.session, id: message.id,
-          ...(error ? { error: { message: error.message || 'Page tool failed.' } } : { result }) });
+          ...(error ? { error: { message: error.message || `Page tool "${String(message.name)}" failed without an error message.` } } : { result }) });
       };
-      request.timer = setTimeout(() => { finish(null, new Error('Page tool timed out.')); request.controller.abort(); }, 29000);
+      request.timer = setTimeout(() => { finish(null, new Error(`Page tool "${String(message.name)}" timed out after 29s.`)); request.controller.abort(); }, 29000);
       try {
         if (!await authorized(connection.url, hosted) || !allowed()) throw new Error('Page access ended.');
         if (request.controller.signal.aborted) return;
